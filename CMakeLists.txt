@@ -59,6 +59,55 @@ endif()
 
 add_subdirectory(src)
 
+find_package(BZip2 REQUIRED)
+find_package(PNG REQUIRED)
+find_package(EXPAT REQUIRED)
+
+add_executable(osm-object-test
+    local-tests/OsmObjectTest.cpp
+)
+
+target_include_directories(osm-object-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_BINARY_DIR}/src
+)
+
+target_link_libraries(osm-object-test PRIVATE
+    qlever_petrimaps_dep
+    3rdparty_dep
+    pb_util
+    pb_util_geo
+    pb_util_json
+    pb_util_http
+    ${PNG_LIBRARIES}
+    pthread
+    curl
+    pb_util_xml
+    ${BZIP2_LIBRARIES}
+    EXPAT::EXPAT
+)
+
+add_test(
+    NAME osm-object-test
+    COMMAND osm-object-test
+)
+
+set_tests_properties(osm-object-test PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+)
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME osm-resolver-mock-test
+    COMMAND ${Python3_EXECUTABLE}
+            ${PROJECT_SOURCE_DIR}/local-tests/resolver_mock_test.py
+            $<TARGET_FILE:osm-object-test>)
+set_tests_properties(osm-resolver-mock-test PROPERTIES TIMEOUT 60)
+add_test(NAME preserve-pbf-http-test
+    COMMAND ${Python3_EXECUTABLE}
+            ${PROJECT_SOURCE_DIR}/local-tests/preserve_pbf_http_test.py
+            $<TARGET_FILE:qlever-petrimaps> $<TARGET_FILE:osm-object-test>)
+set_tests_properties(preserve-pbf-http-test PROPERTIES TIMEOUT 60)
+
 # install target
 install(
   TARGETS qlever-petrimaps DESTINATION bin
