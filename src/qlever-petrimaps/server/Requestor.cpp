@@ -609,11 +609,16 @@ std::string Requestor::lazyFillQuery(
 
   // One subquery per geometry column, each projecting that column to
   // `?geometry`, combined by UNION.
+  //
+  // NOTE: The renaming goes via an internal variable, because QLever rejects
+  // `(?col AS ?geometry)` when the query itself has a column `?geometry`.
   std::string subqueries;
   for (const auto& col : geomColumns) {
     if (subqueries.size()) subqueries += " UNION ";
     subqueries +=
-        "{ SELECT (" + col + " AS ?geometry) WHERE { " + body + " } }";
+        "{ SELECT (?petrimaps_internal_geometry AS ?geometry) WHERE "
+        "{ { SELECT (" +
+        col + " AS ?petrimaps_internal_geometry) WHERE { " + body + " } } } }";
   }
 
   // Only the distinct non-point geometries, in the order of their IDs, so that
