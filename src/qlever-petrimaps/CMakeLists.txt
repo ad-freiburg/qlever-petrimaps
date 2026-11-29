@@ -27,6 +27,7 @@ endif()
 set(qlever_petrimaps_main PetriMapsMain.cpp)
 
 list(REMOVE_ITEM QLEVER_PETRIMAPS_SRC ${qlever_petrimaps_main})
+list(FILTER QLEVER_PETRIMAPS_SRC EXCLUDE REGEX ".*/tests/.*")
 
 include_directories(
 	${QLEVER_PETRIMAPS_INCLUDE_DIR}
@@ -76,3 +77,5 @@ target_link_libraries(qlever_petrimaps_dep PUBLIC
 )
 
 target_link_libraries(qlever-petrimaps qlever_petrimaps_dep 3rdparty_dep pb_util pb_util_geo pb_util_json pb_util_http ${PNG_LIBRARIES} -lpthread -lcurl)
+
+add_subdirectory(tests)
