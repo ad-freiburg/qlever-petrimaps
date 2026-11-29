@@ -513,7 +513,7 @@ function updateOsmDownloadButtonState() {
     ).value;
 
     document.getElementById("osm-download-pbf").disabled =
-        selectedMode !== "fixed";
+        selectedMode === "fast";
 }
 
 function showOsmDialog() {
@@ -587,7 +587,8 @@ function selectedOsmExportConfig(fixedOutputFormat) {
     const config = {
         input_format: preserveInputFormat,
         query: preserveExportQuery,
-        source_dataset: preserveSourceDataset
+        source_dataset: preserveSourceDataset,
+        output_format: fixedOutputFormat
     };
 
     if (preserveResolutionLimits) {

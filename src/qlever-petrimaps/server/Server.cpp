@@ -2343,13 +2343,16 @@ util::http::Answer Server::handleOsmExportReq(
 
   const bool isFixedSourceTsvFormat =
     inputFormat == "fixed-source-tsv";
+  const bool isSourcePreservingFormat =
+      inputFormat == "relation-graph" ||
+      inputFormat == "source-primitives";
 
-  std::string fixedOutputFormat = "pbf";
+  std::string outputFormat = isFixedSourceTsvFormat ? "pbf" : "xml";
 
   if (config.contains("output_format")) {
-    if (!isFixedSourceTsvFormat) {
+    if (!isFixedSourceTsvFormat && !isSourcePreservingFormat) {
       throw std::invalid_argument(
-          "output_format is only supported for fixed-source-tsv export.");
+          "output_format is only supported for source-preserving export.");
     }
 
     if (!config["output_format"].is_string()) {
@@ -2357,21 +2360,15 @@ util::http::Answer Server::handleOsmExportReq(
           "output_format must be either 'xml' or 'pbf'.");
     }
 
-    fixedOutputFormat = config["output_format"].get<std::string>();
+    outputFormat = config["output_format"].get<std::string>();
 
-    if (fixedOutputFormat != "xml" &&
-        fixedOutputFormat != "pbf") {
+    if (outputFormat != "xml" && outputFormat != "pbf") {
       throw std::invalid_argument(
           "output_format must be either 'xml' or 'pbf'.");
     }
   }
 
-  const bool isPbfExport =
-      isFixedSourceTsvFormat && fixedOutputFormat == "pbf";
-
-  const bool isSourcePreservingFormat =
-      inputFormat == "relation-graph" ||
-      inputFormat == "source-primitives";
+  const bool isPbfExport = outputFormat == "pbf";
 
   petrimaps::OsmSourceDataset sourceDataset =
       petrimaps::OsmSourceDataset::Osm;
@@ -2484,8 +2481,13 @@ util::http::Answer Server::handleOsmExportReq(
       const auto roots = readSourcePrimitiveRootsFromQleverQuery(
             backend, query, rootFormat, remoteAddr);
 
-      exportQleverSourcePrimitivesToOsmXmlFile(
+      if (isPbfExport) {
+        exportQleverSourcePrimitivesToOsmPbfFile(
             backend, roots, tempPath, remoteAddr, limits, sourceDataset);
+      } else {
+        exportQleverSourcePrimitivesToOsmXmlFile(
+            backend, roots, tempPath, remoteAddr, limits, sourceDataset);
+      }
     }
   } catch (...) {
     unlink(tempPath);

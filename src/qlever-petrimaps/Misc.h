@@ -210,13 +210,21 @@ struct OsmRelation {
 };
 
 struct OsmPrimitiveStore {
-  std::vector<OsmNode> nodes;
-  std::vector<OsmWay> ways;
-  std::vector<OsmRelation> relations;
+  const std::vector<OsmNode>& getNodes() const { return nodes; }
+  const std::vector<OsmWay>& getWays() const { return ways; }
+  const std::vector<OsmRelation>& getRelations() const { return relations; }
 
   bool insertNode(const OsmNode& node);
   bool insertWay(const OsmWay& way);
   bool insertRelation(const OsmRelation& relation);
+
+ private:
+  std::vector<OsmNode> nodes;
+  std::vector<OsmWay> ways;
+  std::vector<OsmRelation> relations;
+  std::unordered_map<int64_t, size_t> nodeIndex;
+  std::unordered_map<int64_t, size_t> wayIndex;
+  std::unordered_map<int64_t, size_t> relationIndex;
 };
 
 struct OsmUnresolvedReferences {
@@ -301,6 +309,9 @@ void resolveQleverOsmReferencesIntoStore(
 class OsmPrimitiveBuilder {
   public:
     void append(const OsmObject& object, OsmPrimitiveStore* store);
+    size_t coordinateIndexSize() const {
+      return _generatedNodeIdsByCoordinate.size();
+    }
 
   private:
     int64_t _nextNodeId = -1;
@@ -569,6 +580,9 @@ class OsmTsvToXmlExporter {
 
     void parse(const char* data, size_t size);
     void finish();
+    size_t coordinateIndexSize() const {
+      return _primitiveBuilder.coordinateIndexSize();
+    }
 
   private:
     OsmPrimitiveBuilder _primitiveBuilder;
@@ -923,6 +937,15 @@ void exportQleverSourcePrimitivesToOsmXml(
     OsmSourceDataset source = OsmSourceDataset::Osm);
 
 void exportQleverSourcePrimitivesToOsmXmlFile(
+    const std::string& backendUrl,
+    const OsmSourcePrimitiveRoots& roots,
+    const std::string& fileName,
+    const std::string& remoteAddr = "",
+    const OsmQleverResolutionLimits& limits =
+        OsmQleverResolutionLimits(),
+    OsmSourceDataset source = OsmSourceDataset::Osm);
+
+void exportQleverSourcePrimitivesToOsmPbfFile(
     const std::string& backendUrl,
     const OsmSourcePrimitiveRoots& roots,
     const std::string& fileName,

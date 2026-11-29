@@ -7,8 +7,11 @@
 #include <netinet/in.h>
 #include <stdint.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -53,6 +56,17 @@ const static std::string INDEX_HASH_PREFIX = "_6_";
 // max quantized point coordinate (`GeoPoint::maxCoordinateEncoded` in QLever)
 const static uint64_t MAX_QUANTIZED_COORD = (uint64_t(1) << 30) - 1;
 
+namespace {
+class QleverHttpError : public std::runtime_error {
+ public:
+  QleverHttpError(long code, const std::string& message)
+      : std::runtime_error(message), _code(code) {}
+  long code() const { return _code; }
+ private:
+  long _code;
+};
+}  // namespace
+
 // _____________________________________________________________________________
 static uint64_t everySecondBit(uint64_t bits) {
   // Returns number constructed from every second bit of the input
@@ -92,19 +106,37 @@ void petrimaps::performCurlRequest(
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postFields.c_str());
   }
 
+  struct ResponseContext {
+    CURL* curl;
+    CurlParseThread* parser;
+    std::string errorBody;
+    bool errorBodyTruncated = false;
+  } response{curl, &parseThread, "", false};
+
   size_t (*cb)(void* contents, size_t size, size_t nmemb, void* userp) =
       [](void* contents, size_t size, size_t nmemb, void* userp) -> size_t {
     size_t realsize = size * nmemb;
-    auto* t = static_cast<CurlParseThread*>(userp);
-    if (!t->push(static_cast<const char*>(contents), realsize)) {
-      return CURLE_WRITE_ERROR;
+    auto* response = static_cast<ResponseContext*>(userp);
+    long status = 0;
+    curl_easy_getinfo(response->curl, CURLINFO_RESPONSE_CODE, &status);
+    if (status != 200) {
+      // Error pages are not TSV. Keep a bounded excerpt for diagnostics.
+      constexpr size_t maxErrorBytes = 4096;
+      const auto available = maxErrorBytes - response->errorBody.size();
+      const auto keep = std::min(realsize, available);
+      response->errorBody.append(static_cast<const char*>(contents), keep);
+      response->errorBodyTruncated |= keep < realsize;
+      return realsize;
+    }
+    if (!response->parser->push(static_cast<const char*>(contents), realsize)) {
+      return 0;
     }
     return realsize;
   };
 
   // any newly read block will be given to the parse() method of the handed cb
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, cb);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &parseThread);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
   curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
 
   struct curl_slist* headers = 0;
@@ -122,12 +154,27 @@ void petrimaps::performCurlRequest(
   parseThread.finalize();
 
   long httpCode = 0;
+  double totalSeconds = 0, connectSeconds = 0, firstByteSeconds = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+  curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME, &totalSeconds);
+  curl_easy_getinfo(curl, CURLINFO_CONNECT_TIME, &connectSeconds);
+  curl_easy_getinfo(curl, CURLINFO_STARTTRANSFER_TIME, &firstByteSeconds);
 
   if (headers) curl_slist_free_all(headers);
   curl_easy_cleanup(curl);
 
-  // rethrow any exception encountered while parsing
+  if (httpCode != 0 && httpCode != 200) {
+    std::stringstream ss;
+    ss << "QLever backend returned status code " << httpCode;
+    ss << " (total=" << totalSeconds << "s, connect=" << connectSeconds
+       << "s, first_byte=" << firstByteSeconds << "s, curl="
+       << static_cast<int>(res) << ")";
+    if (!response.errorBody.empty()) ss << "\n" << response.errorBody;
+    if (response.errorBodyTruncated) ss << "\n[response truncated]";
+    throw QleverHttpError(httpCode, ss.str());
+  }
+
+  // A successful response can still contain invalid TSV.
   if (parseThread.exception()) std::rethrow_exception(parseThread.exception());
 
   if (res != CURLE_OK) {
@@ -904,14 +951,17 @@ std::string unescapeSparqlLiteralLexicalForm(const std::string& lexicalForm) {
 }  // namespace
 
 bool OsmPrimitiveStore::insertNode(const OsmNode& node) {
-  const auto existing = std::find_if(
-      nodes.begin(), nodes.end(),
-      [&](const OsmNode& candidate) { return candidate.id == node.id;});
-
-  if (existing == nodes.end()) {
-    nodes.push_back(node);
+  const auto inserted = nodeIndex.emplace(node.id, nodes.size());
+  if (inserted.second) {
+    try {
+      nodes.push_back(node);
+    } catch (...) {
+      nodeIndex.erase(inserted.first);
+      throw;
+    }
     return true;
   }
+  const auto* existing = &nodes[inserted.first->second];
 
   if (existing->lon == node.lon &&
       existing->lat == node.lat &&
@@ -925,14 +975,17 @@ bool OsmPrimitiveStore::insertNode(const OsmNode& node) {
 }
 
 bool OsmPrimitiveStore::insertWay(const OsmWay& way) {
-  const auto existing = std::find_if(
-      ways.begin(), ways.end(),
-      [&](const OsmWay& candidate) { return candidate.id == way.id;});
-
-  if (existing == ways.end()) {
-    ways.push_back(way);
+  const auto inserted = wayIndex.emplace(way.id, ways.size());
+  if (inserted.second) {
+    try {
+      ways.push_back(way);
+    } catch (...) {
+      wayIndex.erase(inserted.first);
+      throw;
+    }
     return true;
   }
+  const auto* existing = &ways[inserted.first->second];
 
   if (existing->nodeRefs == way.nodeRefs &&
       existing->tags == way.tags &&
@@ -945,16 +998,17 @@ bool OsmPrimitiveStore::insertWay(const OsmWay& way) {
 }
 
 bool OsmPrimitiveStore::insertRelation(const OsmRelation& relation) {
-  const auto existing = std::find_if(
-      relations.begin(), relations.end(),
-      [&](const OsmRelation& candidate) {
-        return candidate.id == relation.id;
-      });
-
-  if (existing == relations.end()) {
-    relations.push_back(relation);
+  const auto inserted = relationIndex.emplace(relation.id, relations.size());
+  if (inserted.second) {
+    try {
+      relations.push_back(relation);
+    } catch (...) {
+      relationIndex.erase(inserted.first);
+      throw;
+    }
     return true;
   }
+  const auto* existing = &relations[inserted.first->second];
 
   const bool sameMembers =
       existing->members.size() == relation.members.size() &&
@@ -983,22 +1037,22 @@ OsmUnresolvedReferences findUnresolvedOsmReferences(
   std::set<int64_t> presentWayIds;
   std::set<int64_t> presentRelationIds;
 
-  for (const auto& node : store.nodes) {
+  for (const auto& node : store.getNodes()) {
     presentNodeIds.insert(node.id);
   }
 
-  for (const auto& way : store.ways) {
+  for (const auto& way : store.getWays()) {
     presentWayIds.insert(way.id);
   }
 
-  for (const auto& relation : store.relations) {
+  for (const auto& relation : store.getRelations()) {
     presentRelationIds.insert(relation.id);
   }
 
   OsmUnresolvedReferences result;
 
   // Existing ways may reference nodes that have not been fetched yet.
-  for (const auto& way : store.ways) {
+  for (const auto& way : store.getWays()) {
     for (const auto nodeRef : way.nodeRefs) {
       if (presentNodeIds.count(nodeRef) == 0) {
         result.nodeIds.insert(nodeRef);
@@ -1007,7 +1061,7 @@ OsmUnresolvedReferences findUnresolvedOsmReferences(
   }
 
   // Existing relations may reference any OSM primitive type.
-  for (const auto& relation : store.relations) {
+  for (const auto& relation : store.getRelations()) {
     for (const auto& member : relation.members) {
       if (member.type == "node") {
         if (presentNodeIds.count(member.ref) == 0) {
@@ -1040,6 +1094,67 @@ OsmUnresolvedReferences findUnresolvedOsmReferences(
 }
 
 namespace {
+
+template <typename Collector>
+void requestOsmBatch(const std::string& backendUrl,
+                     const std::string& query,
+                     const std::string& remoteAddr,
+                     const char* kind, size_t batchNumber,
+                     const std::set<int64_t>& ids,
+                     Collector* collector) {
+  const auto started = std::chrono::steady_clock::now();
+  try {
+    constexpr size_t maxAttempts = 3;
+    for (size_t attempt = 1; ; ++attempt) {
+      try {
+        petrimaps::RequestReader reader(backendUrl, 0, 0, 0, 0);
+        reader.requestRows(query, [collector](const char* data, size_t size) {
+          collector->parse(data, size);
+        }, remoteAddr);
+        break;
+      } catch (const QleverHttpError& error) {
+        const auto status = error.code();
+        if ((status != 502 && status != 503 && status != 504) ||
+            attempt == maxAttempts) throw;
+        const auto delay = std::chrono::seconds(attempt);
+        LOG(WARN) << "[OSM EXPORT] " << kind << " batch " << batchNumber
+                  << " returned HTTP " << status << "; retry " << attempt
+                  << "/" << (maxAttempts - 1) << " after "
+                  << delay.count() << "s";
+        std::this_thread::sleep_for(delay);
+      }
+    }
+    collector->finish();
+  } catch (const std::exception& error) {
+    // Store only the generated SPARQL query, not backend URL or credentials.
+    // mkstemp creates an unpredictable file with owner-only permissions.
+    char path[] = "/tmp/petrimaps-failed-query-XXXXXX";
+    const int fd = mkstemp(path);
+    std::string diagnosticPath;
+    if (fd >= 0) {
+      FILE* file = fdopen(fd, "w");
+      if (file) {
+        const bool written = fwrite(query.data(), 1, query.size(), file) == query.size();
+        const bool closed = fclose(file) == 0;
+        if (written && closed) diagnosticPath = path;
+        else unlink(path);
+      } else {
+        close(fd);
+        unlink(path);
+      }
+    }
+    const auto elapsed = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - started).count();
+    std::ostringstream message;
+    message << "QLever " << kind << " batch " << batchNumber << " failed ("
+            << ids.size() << " IDs, first=" << *ids.begin() << ", last="
+            << *ids.rbegin() << ", elapsed=" << elapsed << "s). ";
+    if (diagnosticPath.empty()) message << "Could not save failed query. ";
+    else message << "Failed query saved to " << diagnosticPath << ". ";
+    message << error.what();
+    throw std::runtime_error(message.str());
+  }
+}
 
 template <typename Callback>
 void forEachOsmIdBatch(
@@ -1193,16 +1308,8 @@ void fetchQleverWaysIntoStore(
                   << " definitions";
 
         OsmWayTsvCollector collector(store);
-        RequestReader reader(backendUrl, 0, 0, 0, 0);
-
-        reader.requestRows(
-            buildQleverWayBatchQuery(batchIds, source),
-            [&collector](const char* data, size_t size) {
-              collector.parse(data, size);
-            },
-            remoteAddr);
-
-        collector.finish();
+        requestOsmBatch(backendUrl, buildQleverWayBatchQuery(batchIds, source),
+                        remoteAddr, "way", batchNumber, batchIds, &collector);
     });
 
   LOG(INFO) << "[OSM EXPORT] Finished fetching way definitions";
@@ -1323,16 +1430,8 @@ void fetchQleverNodesIntoStore(
                   << " definitions";
 
         OsmNodeTsvCollector collector(store);
-        RequestReader reader(backendUrl, 0, 0, 0, 0);
-
-        reader.requestRows(
-            buildQleverNodeBatchQuery(batchIds, source),
-            [&collector](const char* data, size_t size) {
-              collector.parse(data, size);
-            },
-            remoteAddr);
-
-        collector.finish();
+        requestOsmBatch(backendUrl, buildQleverNodeBatchQuery(batchIds, source),
+                        remoteAddr, "node", batchNumber, batchIds, &collector);
       });
 
 
@@ -1449,16 +1548,8 @@ void fetchQleverRelationsIntoStore(
                   << " definitions";
 
         OsmRelationTsvCollector collector(store);
-        RequestReader reader(backendUrl, 0, 0, 0, 0);
-
-        reader.requestRows(
-            buildQleverRelationBatchQuery(batchIds, source),
-            [&collector](const char* data, size_t size) {
-              collector.parse(data, size);
-            },
-            remoteAddr);
-
-        collector.finish();
+        requestOsmBatch(backendUrl, buildQleverRelationBatchQuery(batchIds, source),
+                        remoteAddr, "relation", batchNumber, batchIds, &collector);
       });
 
   LOG(INFO) << "[OSM EXPORT] Finished fetching relation definitions";
@@ -1479,13 +1570,13 @@ void resolveQleverOsmReferencesIntoStore(
   std::map<int64_t, size_t> relationDepths;
 
   // Relations already present when resolution begins are traversal roots.
-  for (const auto& relation : store->relations) {
+  for (const auto& relation : store->getRelations()) {
     relationDepths.emplace(relation.id, 0);
   }
 
   const auto discoverRelationDepths =
       [&relationDepths](const OsmPrimitiveStore& currentStore) {
-        for (const auto& relation : currentStore.relations) {
+        for (const auto& relation : currentStore.getRelations()) {
           const auto parentIt = relationDepths.find(relation.id);
 
           if (parentIt == relationDepths.end() ||
@@ -1511,9 +1602,9 @@ void resolveQleverOsmReferencesIntoStore(
   };
 
   const auto objectCount = [](const OsmPrimitiveStore& currentStore) {
-    return currentStore.nodes.size() +
-           currentStore.ways.size() +
-           currentStore.relations.size();
+    return currentStore.getNodes().size() +
+           currentStore.getWays().size() +
+           currentStore.getRelations().size();
   };
 
   const auto describeIds = [](const std::set<int64_t>& ids) {
@@ -3352,15 +3443,15 @@ void OsmXmlStreamWriter::write(const OsmPrimitiveStore& store) {
     throw std::runtime_error("Cannot write to a finished OSM XML document");
   }
 
-  for (const auto& node : store.nodes) {
+  for (const auto& node : store.getNodes()) {
     writeNode(node);
   }
 
-  for (const auto& way : store.ways) {
+  for (const auto& way : store.getWays()) {
     writeWay(way);
   }
 
-  for (const auto& relation : store.relations) {
+  for (const auto& relation : store.getRelations()) {
     writeRelation(relation);
   }
 }
@@ -3625,9 +3716,9 @@ void exportQleverFixedOsmTsvToOsmXmlFile(
       readFixedOsmTsvFromQlever(backendUrl, query, remoteAddr);
 
   LOG(INFO) << "[OSM EXPORT] Writing fixed source-object XML: "
-            << store.nodes.size() << " nodes, "
-            << store.ways.size() << " ways, "
-            << store.relations.size() << " relations";
+            << store.getNodes().size() << " nodes, "
+            << store.getWays().size() << " ways, "
+            << store.getRelations().size() << " relations";
 
   writeOsmXmlFile(store, fileName);
 }
@@ -3641,17 +3732,16 @@ void exportQleverFixedOsmTsvToOsmPbfFile(
       readFixedOsmTsvFromQlever(backendUrl, query, remoteAddr);
 
   LOG(INFO) << "[OSM EXPORT] Writing fixed source-object PBF: "
-            << store.nodes.size() << " nodes, "
-            << store.ways.size() << " ways, "
-            << store.relations.size() << " relations";
+            << store.getNodes().size() << " nodes, "
+            << store.getWays().size() << " ways, "
+            << store.getRelations().size() << " relations";
 
   writeOsmPbfFile(store, fileName);
 }
 
-void exportQleverSourcePrimitivesToOsmXml(
+static OsmPrimitiveStore readQleverSourcePrimitives(
     const std::string& backendUrl,
     const OsmSourcePrimitiveRoots& roots,
-    std::ostream& out,
     const std::string& remoteAddr,
     const OsmQleverResolutionLimits& limits,
     OsmSourceDataset source) {
@@ -3676,12 +3766,12 @@ void exportQleverSourcePrimitivesToOsmXml(
 
   for (const auto rootId : roots.nodeIds) {
     const auto found = std::find_if(
-        store.nodes.begin(), store.nodes.end(),
+        store.getNodes().begin(), store.getNodes().end(),
         [rootId](const OsmNode& node) {
           return node.id == rootId;
         });
 
-    if (found == store.nodes.end()) {
+    if (found == store.getNodes().end()) {
       throw std::runtime_error(
           "QLever did not return requested root node ID: " +
           std::to_string(rootId));
@@ -3690,12 +3780,12 @@ void exportQleverSourcePrimitivesToOsmXml(
 
   for (const auto rootId : roots.wayIds) {
     const auto found = std::find_if(
-        store.ways.begin(), store.ways.end(),
+        store.getWays().begin(), store.getWays().end(),
         [rootId](const OsmWay& way) {
           return way.id == rootId;
         });
 
-    if (found == store.ways.end()) {
+    if (found == store.getWays().end()) {
       throw std::runtime_error(
           "QLever did not return requested root way ID: " +
           std::to_string(rootId));
@@ -3704,12 +3794,12 @@ void exportQleverSourcePrimitivesToOsmXml(
 
   for (const auto rootId : roots.relationIds) {
     const auto found = std::find_if(
-        store.relations.begin(), store.relations.end(),
+        store.getRelations().begin(), store.getRelations().end(),
         [rootId](const OsmRelation& relation) {
           return relation.id == rootId;
         });
 
-    if (found == store.relations.end()) {
+    if (found == store.getRelations().end()) {
       throw std::runtime_error(
           "QLever did not return requested root relation ID: " +
           std::to_string(rootId));
@@ -3719,7 +3809,31 @@ void exportQleverSourcePrimitivesToOsmXml(
   resolveQleverOsmReferencesIntoStore(
       backendUrl, &store, remoteAddr, limits, source);
 
+  return store;
+}
+
+void exportQleverSourcePrimitivesToOsmXml(
+    const std::string& backendUrl,
+    const OsmSourcePrimitiveRoots& roots,
+    std::ostream& out,
+    const std::string& remoteAddr,
+    const OsmQleverResolutionLimits& limits,
+    OsmSourceDataset source) {
+  const auto store = readQleverSourcePrimitives(
+      backendUrl, roots, remoteAddr, limits, source);
   writeOsmXml(store, out);
+}
+
+void exportQleverSourcePrimitivesToOsmPbfFile(
+    const std::string& backendUrl,
+    const OsmSourcePrimitiveRoots& roots,
+    const std::string& fileName,
+    const std::string& remoteAddr,
+    const OsmQleverResolutionLimits& limits,
+    OsmSourceDataset source) {
+  const auto store = readQleverSourcePrimitives(
+      backendUrl, roots, remoteAddr, limits, source);
+  writeOsmPbfFile(store, fileName);
 }
 
 void exportQleverRelationTsvToOsmXmlFile(
@@ -3877,7 +3991,7 @@ void writeOsmPbfFile(const OsmPrimitiveStore& store,
     osmium::memory::Buffer nodeBuffer(
         1024 * 1024, osmium::memory::Buffer::auto_grow::yes);
 
-    for (const auto& node : store.nodes) {
+    for (const auto& node : store.getNodes()) {
       osmium::builder::NodeBuilder nodeBuilder(nodeBuffer);
 
       nodeBuilder.set_id(node.id);
@@ -3902,7 +4016,7 @@ void writeOsmPbfFile(const OsmPrimitiveStore& store,
     osmium::memory::Buffer wayBuffer(
         1024 * 1024, osmium::memory::Buffer::auto_grow::yes);
 
-    for (const auto& way : store.ways) {
+    for (const auto& way : store.getWays()) {
       osmium::builder::WayBuilder wayBuilder(wayBuffer);
 
       wayBuilder.set_id(way.id);
@@ -3934,7 +4048,7 @@ void writeOsmPbfFile(const OsmPrimitiveStore& store,
     osmium::memory::Buffer relationBuffer(
         1024 * 1024, osmium::memory::Buffer::auto_grow::yes);
 
-    for (const auto& relation : store.relations) {
+    for (const auto& relation : store.getRelations()) {
       osmium::builder::RelationBuilder relationBuilder(
           relationBuffer);
 
