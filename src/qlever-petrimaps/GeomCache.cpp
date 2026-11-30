@@ -396,24 +396,22 @@ void GeomCache::request() {
   std::string pointsFName;
   _pointsTmpFd = util::getTmpF(_cacheDir, "points", "", &pointsFName);
   _pointsF.open(pointsFName, mode);
+  unlink(pointsFName.c_str());
 
   std::string linePointsFName;
   _linePointsTmpFd =
       util::getTmpF(_cacheDir, "linepoints", "", &linePointsFName);
   _linePointsF.open(linePointsFName, mode);
+  unlink(linePointsFName.c_str());
 
   std::string linesFName;
   _linesTmpFd = util::getTmpF(_cacheDir, "lines", "", &linesFName);
   _linesF.open(linesFName, mode);
+  unlink(linesFName.c_str());
 
   std::string qidToIdFName;
   _qidToIdOutFd = util::getTmpF(_cacheDir, "qidtoid", "", &qidToIdFName);
   _qidToIdF.open(qidToIdFName, mode);
-
-  // immediately unlink
-  unlink(pointsFName.c_str());
-  unlink(linePointsFName.c_str());
-  unlink(linesFName.c_str());
   unlink(qidToIdFName.c_str());
 
   _pointsFSize = 0;
@@ -510,7 +508,7 @@ void GeomCache::requestIds() {
     LOG(WARN) << "[GEOMCACHE] Results were not sorted by qlever ID, sorting "
               << _qidToIdOutSize << " entries...";
 
-    int sortedFd = util::getTmpFUnlinked("", "qidtoidsorted");
+    int sortedFd = util::getTmpFUnlinked(_cacheDir, "qidtoidsorted");
     size_t numThreads = std::max<size_t>(
         1, std::min<size_t>(4, std::thread::hardware_concurrency()));
     size_t maxMem = std::min<size_t>(_maxMemory, QID_TO_ID_SORT_MEM);
@@ -1168,43 +1166,49 @@ GeomCache::DiskOffsets GeomCache::serializeToDisk(
 
   DiskOffsets offs;
 
-  std::string h = _indexHash.substr(0, 99);
-  h.insert(h.end(), 99 - h.size(), ' ');
+  // remove the temporary file on any exception
+  try {
+    std::string h = _indexHash.substr(0, 99);
+    h.insert(h.end(), 99 - h.size(), ' ');
 
-  // null byte is 100
-  assert(h.size() == 99);
-  f.write(h.c_str(), 100);
+    // null byte is 100
+    assert(h.size() == 99);
+    f.write(h.c_str(), 100);
 
-  // fill query
-  size_t fillQuerySize = _config.fillQuery.size();
-  f.write(reinterpret_cast<const char*>(&fillQuerySize), sizeof(size_t));
-  f.write(_config.fillQuery.c_str(), _config.fillQuery.size());
+    // fill query
+    size_t fillQuerySize = _config.fillQuery.size();
+    f.write(reinterpret_cast<const char*>(&fillQuerySize), sizeof(size_t));
+    f.write(_config.fillQuery.c_str(), _config.fillQuery.size());
 
-  // points
-  size_t num = _pointsFSize;
-  f.write(reinterpret_cast<const char*>(&num), sizeof(size_t));
-  offs.points = f.tellp();
-  copy(_pointsTmpFd, sizeof(util::geo::FPoint) * num, &f);
+    // points
+    size_t num = _pointsFSize;
+    f.write(reinterpret_cast<const char*>(&num), sizeof(size_t));
+    offs.points = f.tellp();
+    copy(_pointsTmpFd, sizeof(util::geo::FPoint) * num, &f);
 
-  // line points
-  num = _linePointsFSize;
-  f.write(reinterpret_cast<const char*>(&num), sizeof(size_t));
-  offs.linePoints = f.tellp();
-  copy(_linePointsTmpFd, sizeof(util::geo::Point<int16_t>) * num, &f);
+    // line points
+    num = _linePointsFSize;
+    f.write(reinterpret_cast<const char*>(&num), sizeof(size_t));
+    offs.linePoints = f.tellp();
+    copy(_linePointsTmpFd, sizeof(util::geo::Point<int16_t>) * num, &f);
 
-  // lines
-  num = _linesFSize;
-  f.write(reinterpret_cast<const char*>(&num), sizeof(size_t));
-  offs.lines = f.tellp();
-  copy(_linesTmpFd, sizeof(size_t) * num, &f);
+    // lines
+    num = _linesFSize;
+    f.write(reinterpret_cast<const char*>(&num), sizeof(size_t));
+    offs.lines = f.tellp();
+    copy(_linesTmpFd, sizeof(size_t) * num, &f);
 
-  // qidToId
-  num = _qidToIdOutSize;
-  f.write(reinterpret_cast<const char*>(&num), sizeof(size_t));
-  offs.qidToId = f.tellp();
-  copy(_qidToIdOutFd, sizeof(IdMapping) * num, &f);
+    // qidToId
+    num = _qidToIdOutSize;
+    f.write(reinterpret_cast<const char*>(&num), sizeof(size_t));
+    offs.qidToId = f.tellp();
+    copy(_qidToIdOutFd, sizeof(IdMapping) * num, &f);
 
-  f.close();
+    f.close();
+  } catch (...) {
+    unlink(tmpFname.c_str());
+    throw;
+  }
 
   if (!f) {
     unlink(tmpFname.c_str());
