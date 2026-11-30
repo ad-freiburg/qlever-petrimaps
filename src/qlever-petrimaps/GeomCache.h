@@ -102,18 +102,18 @@ class GeomCache {
  public:
   GeomCache()
       : _config(),
-        _curRow(0),
         _maxMemory(-1),
         _cacheDir(util::getTmpDir()),
-        _persistOnDisk(false) {}
+        _persistOnDisk(false),
+        _curRow(0) {}
 
   GeomCache(const GeomCacheConfig& config, size_t maxMemory,
             const std::string& cacheDir, bool persistOnDisk)
       : _config(config),
-        _curRow(0),
         _maxMemory(maxMemory),
         _cacheDir(cacheDir.empty() ? util::getTmpDir() : cacheDir),
-        _persistOnDisk(persistOnDisk) {}
+        _persistOnDisk(persistOnDisk),
+        _curRow(0) {}
 
   ~GeomCache() {
     closeQidToIdOut();
@@ -224,28 +224,12 @@ class GeomCache {
   size_t getCurrentProgress();
 
  private:
-  GeomCacheConfig _config;
-
-  uint8_t _curByte;
-  ID _curId;
-  size_t _totalSize = 0;
-  std::atomic<size_t> _curRow;
-  size_t _curUniqueGeom;
-  size_t _maxMemory;
-  std::string _cacheDir;
-  bool _persistOnDisk;
-
-  enum _LoadStatusStages { Parse = 1, ParseIds, FromFile, Finished };
-  _LoadStatusStages _loadStatusStage = Parse;
-
   // Get the right SPARQL query for the given backend.
   const std::string& getFillQuery() const;
   std::string getCountQuery() const;
 
   std::string requestIndexHash();
-
   GeoPointFormat requestGeoPointFormat();
-
   void requestRasterMeta();
 
   std::string queryFields(std::string query, size_t offset, size_t limit) const;
@@ -263,44 +247,83 @@ class GeomCache {
     return util::geo::projectToWebMerc<double>(p, sourceCRS);
   }
 
-  static const uint8_t LINE_IS_AREA = 1;
-  static const uint8_t LINE_IS_INNER_AREA = 2;
-  std::vector<util::geo::I32Box, util::no_init_allocator<util::geo::I32Box>>
-      _lineBoxes;
-  std::vector<uint8_t, util::no_init_allocator<uint8_t>> _lineFlags;
-
-  util::BlockReader<util::geo::Point<int16_t>> _linePoints{1024 * 1024};
-  util::BlockReader<size_t> _lines;
-  util::BlockReader<util::geo::FPoint> _points;
-
-  int _pointsTmpFd = -1;
-  int _linePointsTmpFd = -1;
-  int _linesTmpFd = -1;
-
   void openLinePoints(const std::string& fname, size_t linePointsOff,
                       size_t numLinePoints, size_t linesOff, size_t numLines);
   void closeLinePoints();
   void buildLineMetas();
 
-  size_t _pointsFSize;
-  size_t _linePointsFSize;
-  size_t _linesFSize;
-  size_t _qidToIdFSize;
+  static int cmpQidToId(const void* a, const void* b);
 
-  size_t _lastBytesReceived;
-  std::chrono::time_point<std::chrono::high_resolution_clock> _lastReceivedTime;
+  void readPlaceholder();
+  void writeQidToId(const IdMapping& idm);
+  void flushQidToIdOut();
+  void closeQidToIdOut();
+
+  static const uint8_t LINE_IS_AREA = 1;
+  static const uint8_t LINE_IS_INNER_AREA = 2;
+
+  static const size_t QID_TO_ID_OUT_BUF = 64 * 1024;
+  static const size_t QID_TO_ID_SORT_MEM = 512 * 1024 * 1024;
+
+  // configuration
+  GeomCacheConfig _config;
+  size_t _maxMemory;
+  std::string _cacheDir;
+  bool _persistOnDisk;
+
+  // backend meta data
+  std::string _indexHash;
+  GeoPointFormat _geoPointFormat;
+  std::map<size_t, std::pair<double, double>> _rasterMeta;
+
+  // load state and progress
+  mutable std::mutex _m;
+  bool _ready = false;
+
+  enum _LoadStatusStages { Parse = 1, ParseIds, FromFile, Finished };
+  _LoadStatusStages _loadStatusStage = Parse;
+
+  size_t _totalSize = 0;
+  std::atomic<size_t> _curRow;
+
+  // geometries on disk (ON DISK)
+  util::BlockReader<util::geo::FPoint> _points;
+  util::BlockReader<util::geo::Point<int16_t>> _linePoints{1024 * 1024};
+  util::BlockReader<size_t> _lines;
+  util::IndexedBlockReader<IdMapping> _qidToId;
+
+  // line meta data (IN MEMORY)
+  std::vector<util::geo::I32Box, util::no_init_allocator<util::geo::I32Box>>
+      _lineBoxes;
+  std::vector<uint8_t, util::no_init_allocator<uint8_t>> _lineFlags;
+
+  // tmp files for building
+  int _pointsTmpFd = -1;
+  int _linePointsTmpFd = -1;
+  int _linesTmpFd = -1;
 
   std::fstream _pointsF;
   std::fstream _linePointsF;
   std::fstream _linesF;
   std::fstream _qidToIdF;
 
-  std::map<size_t, std::pair<double, double>> _rasterMeta;
+  size_t _pointsFSize;
+  size_t _linePointsFSize;
+  size_t _linesFSize;
+  size_t _qidToIdFSize;
 
+  // parser states
+  std::string _dangling, _prev, _raw;
+  ParseState _state;
+  uint8_t _curByte;
+  ID _curId;
+  size_t _curUniqueGeom;
   size_t _geometryDuplicates = 0;
 
-  size_t _lastQid = -1;
+  size_t _lastBytesReceived;
+  std::chrono::time_point<std::chrono::high_resolution_clock> _lastReceivedTime;
 
+  size_t _lastQid = -1;
   IdMapping _lastQidToId;
 
   IdMapping _nextPlaceholder;
@@ -312,28 +335,6 @@ class GeomCache {
   std::vector<IdMapping> _qidToIdOutBuf;
   QLEVER_ID_TYPE _qidToIdOutLastQid = 0;
   bool _qidToIdOutSorted = true;
-
-  static const size_t QID_TO_ID_OUT_BUF = 64 * 1024;
-  static const size_t QID_TO_ID_SORT_MEM = 512 * 1024 * 1024;
-
-  static int cmpQidToId(const void* a, const void* b);
-
-  void readPlaceholder();
-  void writeQidToId(const IdMapping& idm);
-  void flushQidToIdOut();
-  void closeQidToIdOut();
-
-  util::IndexedBlockReader<IdMapping> _qidToId;
-
-  std::string _dangling, _prev, _raw;
-  ParseState _state;
-
-  mutable std::mutex _m;
-  bool _ready = false;
-
-  std::string _indexHash;
-
-  GeoPointFormat _geoPointFormat;
 };
 }  // namespace petrimaps
 
