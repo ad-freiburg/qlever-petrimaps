@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "qlever-petrimaps/Misc.h"
+#include "util/BlockReader.h"
 #include "util/geo/Geo.h"
 #include "util/log/Log.h"
 
@@ -93,17 +94,44 @@ inline bool operator!=(const GeomCacheConfig& l, const GeomCacheConfig& r) {
   return !(l == r);
 }
 
+typedef std::vector<util::geo::Point<int16_t>,
+                    util::no_init_allocator<util::geo::Point<int16_t>>>
+    LinePoints;
+
 class GeomCache {
  public:
-  GeomCache() : _config(), _curRow(0), _maxMemory(-1) {}
-  explicit GeomCache(const GeomCacheConfig& config, size_t maxMemory)
-      : _config(config), _curRow(0), _maxMemory(maxMemory) {}
+  GeomCache()
+      : _config(),
+        _maxMemory(-1),
+        _cacheDir(util::getTmpDir()),
+        _persistOnDisk(false),
+        _curRow(0) {}
+
+  GeomCache(const GeomCacheConfig& config, size_t maxMemory,
+            const std::string& cacheDir, bool persistOnDisk)
+      : _config(config),
+        _maxMemory(maxMemory),
+        _cacheDir(cacheDir.empty() ? util::getTmpDir() : cacheDir),
+        _persistOnDisk(persistOnDisk),
+        _curRow(0) {}
+
+  ~GeomCache() {
+    closeQidToIdOut();
+    closeLinePoints();
+  }
+
+  // owns file descriptors, must not be copied
+  GeomCache(const GeomCache&) = delete;
+  GeomCache& operator=(const GeomCache&) = delete;
 
   GeomCache& operator=(GeomCache&& o) {
     _config = o._config;
-    _lines = std::move(o._lines);
+    _lineBoxes = std::move(o._lineBoxes);
+    closeLinePoints();
     _linePoints = std::move(o._linePoints);
+    _lines = std::move(o._lines);
     _points = std::move(o._points);
+    _qidToId = std::move(o._qidToId);
     _dangling = o._dangling;
     _state = o._state;
     return *this;
@@ -116,7 +144,7 @@ class GeomCache {
     return ready;
   }
 
-  std::string load(const std::string& cacheFile);
+  std::string load();
 
   void request();
   size_t requestSize();
@@ -138,42 +166,54 @@ class GeomCache {
   // coordinates, see `RequestReader::requestGeoPointFormat`.
   GeoPointFormat getGeoPointFormat() const { return _geoPointFormat; }
 
-  const std::vector<util::geo::FPoint,
-                    util::no_init_allocator<util::geo::FPoint>>&
-  getPoints() const {
-    return _points;
+  // read the points of the point objects in objs from disk into out, out[i]
+  // is the point of objs[i], entries of non-point objects are undefined
+  void readPoints(
+      const std::vector<std::pair<GID_TYPE, ROW_TYPE>>& objs,
+      std::vector<util::geo::FPoint,
+                  util::no_init_allocator<util::geo::FPoint>>* out) const;
+
+  // read lineId points from disk into a buffer
+  void readLinePoints(LINEID_TYPE lineId, LinePoints* buf) const;
+
+  // the bounding box of a line, NOT exact, may be rounded outward b/o prec loss
+  util::geo::DBox getLineBBox(LINEID_TYPE lineId) const {
+    LineBox b = _lineBoxes[lineId];
+    uint64_t offX = b & LINE_BOX_COORD_MASK;
+    uint64_t offY = (b >> LINE_BOX_Y_SHIFT) & LINE_BOX_COORD_MASK;
+    double x = LINE_BOX_ORIGIN + static_cast<double>(offX);
+    double y = LINE_BOX_ORIGIN + static_cast<double>(offY);
+    double w = unpackLineBoxSize((b >> LINE_BOX_W_SHIFT) & LINE_BOX_EXP_MASK);
+    double h = unpackLineBoxSize((b >> LINE_BOX_H_SHIFT) & LINE_BOX_EXP_MASK);
+    return util::geo::DBox(util::geo::DPoint(x, y),
+                           util::geo::DPoint(x + w, y + h));
   }
 
-  const std::vector<util::geo::Point<int16_t>,
-                    util::no_init_allocator<util::geo::Point<int16_t>>>&
-  getLinePoints() const {
-    return _linePoints;
+  bool isArea(LINEID_TYPE lineId) const {
+    return _lineBoxes[lineId] & LINE_IS_AREA;
   }
 
-  const std::vector<size_t, util::no_init_allocator<size_t>>& getLines() const {
-    return _lines;
+  bool isInnerArea(LINEID_TYPE lineId) const {
+    return _lineBoxes[lineId] & LINE_IS_INNER_AREA;
   }
 
-  util::geo::FBox getPointBBox(size_t id) const {
-    return util::geo::getBoundingBox(_points[id]);
-  }
-  util::geo::DBox getLineBBox(LINEID_TYPE lineId) const;
+  struct DiskOffsets {
+    size_t points;
+    size_t linePoints;
+    size_t lines;
+    size_t qidToId;
+  };
 
-  void serializeToDisk(const std::string& fname) const;
+  DiskOffsets serializeToDisk(const std::string& fname) const;
 
-  void fromDisk(const std::string& fname, size_t blockSize = 1024 * 1024);
+  void fromDisk(const std::string& fname);
 
-  size_t getLine(LINEID_TYPE lineId) const { return _lines[lineId]; }
   bool setConfig(const GeomCacheConfig& cfg) {
     if (_config.fillQuery != cfg.fillQuery) {
       _config = cfg;
       return true;
     }
     return false;
-  }
-
-  size_t getLineEnd(LINEID_TYPE lineId) const {
-    return lineId + 1 < _lines.size() ? _lines[lineId + 1] : _linePoints.size();
   }
 
   static std::string indexHashFromDisk(const std::string& fname);
@@ -188,28 +228,12 @@ class GeomCache {
   size_t getCurrentProgress();
 
  private:
-  GeomCacheConfig _config;
-
-  uint8_t _curByte;
-  ID _curId;
-  QLEVER_ID_TYPE _maxQid;
-  size_t _totalSize = 0;
-  std::atomic<size_t> _curRow;
-  std::atomic<size_t> _curIdRow;
-  size_t _curUniqueGeom;
-  size_t _maxMemory;
-
-  enum _LoadStatusStages { Parse = 1, ParseIds, FromFile, Finished };
-  _LoadStatusStages _loadStatusStage = Parse;
-
   // Get the right SPARQL query for the given backend.
   const std::string& getFillQuery() const;
   std::string getCountQuery() const;
 
   std::string requestIndexHash();
-
   GeoPointFormat requestGeoPointFormat();
-
   void requestRasterMeta();
 
   std::string queryFields(std::string query, size_t offset, size_t limit) const;
@@ -227,45 +251,119 @@ class GeomCache {
     return util::geo::projectToWebMerc<double>(p, sourceCRS);
   }
 
-  std::vector<util::geo::FPoint, util::no_init_allocator<util::geo::FPoint>>
-      _points;
-  std::vector<util::geo::Point<int16_t>,
-              util::no_init_allocator<util::geo::Point<int16_t>>>
-      _linePoints;
-  std::vector<size_t, util::no_init_allocator<size_t>> _lines;
+  void openLinePoints(const std::string& fname, size_t linePointsOff,
+                      size_t numLinePoints, size_t linesOff, size_t numLines);
+  void closeLinePoints();
+  void buildLineMetas();
 
-  size_t _pointsFSize;
-  size_t _linePointsFSize;
-  size_t _linesFSize;
-  size_t _qidToIdFSize;
+  static int cmpQidToId(const void* a, const void* b);
 
-  size_t _lastBytesReceived;
-  std::chrono::time_point<std::chrono::high_resolution_clock> _lastReceivedTime;
+  void readPlaceholder();
+  void writeQidToId(const IdMapping& idm);
+  void flushQidToIdOut();
+  void closeQidToIdOut();
+
+  // 26 bits of ll x
+  // 26 bits of ll y
+  // 5 bit e so that 2^e is the box width
+  // 5 bit e so that 2^e is the box heigh
+  // 2 bit line flags
+  typedef uint64_t LineBox;
+
+  static const int64_t LINE_BOX_ORIGIN = -20037509;
+
+  static const uint64_t LINE_BOX_COORD_BITS = 26;
+  static const uint64_t LINE_BOX_EXP_BITS = 5;
+  static const uint64_t LINE_BOX_COORD_MASK =
+      (uint64_t(1) << LINE_BOX_COORD_BITS) - 1;
+  static const uint64_t LINE_BOX_EXP_MASK =
+      (uint64_t(1) << LINE_BOX_EXP_BITS) - 1;
+
+  static const uint64_t LINE_BOX_Y_SHIFT = LINE_BOX_COORD_BITS;
+  static const uint64_t LINE_BOX_W_SHIFT = 2 * LINE_BOX_COORD_BITS;
+  static const uint64_t LINE_BOX_H_SHIFT = LINE_BOX_W_SHIFT + LINE_BOX_EXP_BITS;
+
+  static const uint64_t LINE_IS_AREA = uint64_t(1) << 62;
+  static const uint64_t LINE_IS_INNER_AREA = uint64_t(1) << 63;
+
+  static LineBox packLineBox(const util::geo::I32Box& box, bool isArea,
+                             bool isInner);
+  static uint64_t packLineBoxSize(int64_t size);
+  static double unpackLineBoxSize(uint64_t exp) {
+    return static_cast<double>(uint64_t(1) << exp);
+  }
+
+  static const size_t QID_TO_ID_OUT_BUF = 64 * 1024;
+  static const size_t QID_TO_ID_SORT_MEM = 512 * 1024 * 1024;
+
+  // configuration
+  GeomCacheConfig _config;
+  size_t _maxMemory;
+  std::string _cacheDir;
+  bool _persistOnDisk;
+
+  // backend meta data
+  std::string _indexHash;
+  GeoPointFormat _geoPointFormat;
+  std::map<size_t, std::pair<double, double>> _rasterMeta;
+
+  // load state and progress
+  mutable std::mutex _m;
+  bool _ready = false;
+
+  enum _LoadStatusStages { Parse = 1, ParseIds, FromFile, Finished };
+  _LoadStatusStages _loadStatusStage = Parse;
+
+  size_t _totalSize = 0;
+  std::atomic<size_t> _curRow;
+
+  // geometries on disk (ON DISK)
+  util::BlockReader<util::geo::FPoint> _points;
+  util::BlockReader<util::geo::Point<int16_t>> _linePoints{1024 * 1024};
+  util::BlockReader<size_t> _lines;
+  util::IndexedBlockReader<IdMapping> _qidToId;
+
+  // line meta data (IN MEMORY)
+  std::vector<LineBox, util::no_init_allocator<LineBox>> _lineBoxes;
+
+  // tmp files for building
+  int _pointsTmpFd = -1;
+  int _linePointsTmpFd = -1;
+  int _linesTmpFd = -1;
 
   std::fstream _pointsF;
   std::fstream _linePointsF;
   std::fstream _linesF;
   std::fstream _qidToIdF;
 
-  std::map<size_t, std::pair<double, double>> _rasterMeta;
+  size_t _pointsFSize;
+  size_t _linePointsFSize;
+  size_t _linesFSize;
+  size_t _qidToIdFSize;
 
-  size_t _geometryDuplicates = 0;
-
-  size_t _lastQid = -1;
-
-  IdMapping _lastQidToId;
-
-  std::vector<IdMapping, util::no_init_allocator<IdMapping>> _qidToId;
-
+  // parser states
   std::string _dangling, _prev, _raw;
   ParseState _state;
+  uint8_t _curByte;
+  ID _curId;
+  size_t _curUniqueGeom;
+  size_t _geometryDuplicates = 0;
 
-  mutable std::mutex _m;
-  bool _ready = false;
+  size_t _lastBytesReceived;
+  std::chrono::time_point<std::chrono::high_resolution_clock> _lastReceivedTime;
 
-  std::string _indexHash;
+  size_t _lastQid = -1;
+  IdMapping _lastQidToId;
 
-  GeoPointFormat _geoPointFormat;
+  IdMapping _nextPlaceholder;
+  bool _hasNextPlaceholder = false;
+  size_t _placeholdersRead = 0;
+
+  int _qidToIdOutFd = -1;
+  size_t _qidToIdOutSize = 0;
+  std::vector<IdMapping> _qidToIdOutBuf;
+  QLEVER_ID_TYPE _qidToIdOutLastQid = 0;
+  bool _qidToIdOutSorted = true;
 };
 }  // namespace petrimaps
 

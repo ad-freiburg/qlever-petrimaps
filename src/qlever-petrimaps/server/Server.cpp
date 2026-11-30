@@ -72,6 +72,8 @@ using util::geo::LineSegment;
 using util::geo::webMercToLatLng;
 
 const static double THRESHOLD = 200;
+
+const static size_t MAX_RENDER_THREADS = 4;
 static std::atomic<size_t> _curRow;
 
 // _____________________________________________________________________________
@@ -423,11 +425,13 @@ util::http::Answer Server::handleHeatMapReq(const Params& pars,
     if (lcfg.colorscheme == "Reds") colorScheme = heatmap_cs_Reds_discrete;
   }
 
-  checkMem(sizeof(float) * w * h, _maxMemory);
+  checkMem(2 * sizeof(float) * w * h, _maxMemory);
   double realCellSize = r->getPointGrid(lid).getCellWidth();
   double virtCellSize = res * 1.5;
 
-  size_t NUM_THREADS = std::thread::hardware_concurrency();
+  size_t NUM_THREADS = std::max<size_t>(
+      1, std::min<size_t>(MAX_RENDER_THREADS,
+                          std::thread::hardware_concurrency()));
 
   size_t subCellSize = (size_t)ceil(realCellSize / virtCellSize);
 
@@ -435,11 +439,13 @@ util::http::Answer Server::handleHeatMapReq(const Params& pars,
   LOG(INFO) << "[SERVER] Virt cell size: " << virtCellSize;
   LOG(INFO) << "[SERVER] Num virt cells: " << subCellSize * subCellSize;
 
-  checkMem(sizeof(unsigned char) * w * h * 4 +
-               sizeof(unsigned char) * w * h * 4 * NUM_THREADS * 2,
-           _maxMemory);
+  size_t numRenderThreads = res < THRESHOLD ? 1 : NUM_THREADS;
+
+  LOG(INFO) << "[SERVER] Render threads: " << numRenderThreads;
+
+  checkMem(RenderContext::maxMem(w, h, style, numRenderThreads), _maxMemory);
   RenderContext rcontext(w, h, orx, ory, mercW, mercH, style, lcfg.objectStyle,
-                         NUM_THREADS);
+                         numRenderThreads);
 
   // POINTS
   if (intersects(r->getPointGrid(lid).getBBox(), fbbox)) {
@@ -491,7 +497,7 @@ util::http::Answer Server::handleHeatMapReq(const Params& pars,
       auto iBox = intersection(r->getPointGrid(lid).getBBox(), fbbox);
       const auto& grid = r->getPointGrid(lid);
 
-#pragma omp parallel for num_threads(NUM_THREADS) schedule(static)
+#pragma omp parallel for num_threads(numRenderThreads) schedule(static)
       for (size_t x = grid.getCellXFromX(iBox.getLowerLeft().getX());
            x <= grid.getCellXFromX(iBox.getUpperRight().getX()); x++) {
         for (size_t y = grid.getCellYFromY(iBox.getLowerLeft().getY());
@@ -552,7 +558,17 @@ util::http::Answer Server::handleHeatMapReq(const Params& pars,
         if (idx > 0 && ret[idx] == ret[idx - 1]) continue;
         auto oid = ret[idx];
         auto gid = r->getObject(lid, oid).first;
-        if (!util::geo::intersects(r->getLineBBox(gid), bbox)) continue;
+        const auto& lbox = r->getLineBBox(gid);
+        if (!util::geo::intersects(lbox, bbox)) continue;
+
+        if (lbox.getUpperRight().getX() - lbox.getLowerLeft().getX() < res &&
+            lbox.getUpperRight().getY() - lbox.getLowerLeft().getY() < res) {
+          auto pix = RenderContext::mercToPx(util::geo::centroid(lbox), orx,
+                                             ory, mercW, mercH, w, h);
+          // shortcut to avoid any disk lookup
+          rcontext.drawLinePoint(0, pix.getX(), pix.getY(), 1, 1, 1);
+          continue;
+        }
 
         if (r->isArea(gid) && !r->isInnerArea(gid)) {
           rcontext.drawArea(0, r->extractLineGeom(gid, 3 * res),
@@ -571,7 +587,7 @@ util::http::Answer Server::handleHeatMapReq(const Params& pars,
       const auto& agrid = r->getAreaGrid(lid);
       auto iBox = intersection(lpgrid.getBBox(), fbbox);
 
-#pragma omp parallel for num_threads(NUM_THREADS) schedule(static)
+#pragma omp parallel for num_threads(numRenderThreads) schedule(static)
       for (size_t x = lpgrid.getCellXFromX(iBox.getLowerLeft().getX());
            x <= lpgrid.getCellXFromX(iBox.getUpperRight().getX()); x++) {
         for (size_t y = lpgrid.getCellYFromY(iBox.getLowerLeft().getY());
@@ -2337,7 +2353,8 @@ void Server::createCache(const GeomCacheConfig& cfg) const {
                   << cfg.fillQuery;
       }
     } else {
-      cache = std::shared_ptr<GeomCache>(new GeomCache(cfg, _maxMemory));
+      cache = std::shared_ptr<GeomCache>(
+          new GeomCache(cfg, _maxMemory, _cacheDir, !_cacheDir.empty()));
       _caches[cfg.backend] = cache;
     }
   }
@@ -2348,7 +2365,7 @@ std::string Server::loadCache(const GeomCacheConfig& cfg) const {
   std::shared_ptr<GeomCache> cache = _caches[cfg.backend];
 
   try {
-    return cache->load(_cacheDir);
+    return cache->load();
   } catch (...) {
     std::lock_guard<std::mutex> guard(_m);
 

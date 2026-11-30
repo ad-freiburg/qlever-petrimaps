@@ -14,10 +14,13 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
+#include <thread>
 
 #include "qlever-petrimaps/GeomCache.h"
 #include "qlever-petrimaps/Misc.h"
@@ -42,8 +45,64 @@ using util::LogLevel::ERROR;
 using util::LogLevel::INFO;
 using util::LogLevel::WARN;
 
+const size_t GeomCache::QID_TO_ID_OUT_BUF;
+const size_t GeomCache::QID_TO_ID_SORT_MEM;
+const int64_t GeomCache::LINE_BOX_ORIGIN;
+const uint64_t GeomCache::LINE_BOX_COORD_BITS;
+const uint64_t GeomCache::LINE_BOX_EXP_BITS;
+const uint64_t GeomCache::LINE_BOX_COORD_MASK;
+const uint64_t GeomCache::LINE_BOX_EXP_MASK;
+const uint64_t GeomCache::LINE_BOX_Y_SHIFT;
+const uint64_t GeomCache::LINE_BOX_W_SHIFT;
+const uint64_t GeomCache::LINE_BOX_H_SHIFT;
+const uint64_t GeomCache::LINE_IS_AREA;
+const uint64_t GeomCache::LINE_IS_INNER_AREA;
+
 // _____________________________________________________________________________
-const std::string &GeomCache::getFillQuery() const { return _config.fillQuery; }
+GeomCache::LineBox GeomCache::packLineBox(const util::geo::I32Box& box,
+                                          bool isArea, bool isInner) {
+  // important: we must round outwards here to ensure that the bbox is not
+  // smaller than in reality
+  int64_t llX = std::floor(box.getLowerLeft().getX() / 10.0);
+  int64_t llY = std::floor(box.getLowerLeft().getY() / 10.0);
+  int64_t urX = std::ceil(box.getUpperRight().getX() / 10.0);
+  int64_t urY = std::ceil(box.getUpperRight().getY() / 10.0);
+
+  int64_t coordMax = LINE_BOX_ORIGIN + int64_t(LINE_BOX_COORD_MASK);
+  if (llX < LINE_BOX_ORIGIN) llX = LINE_BOX_ORIGIN;
+  if (llY < LINE_BOX_ORIGIN) llY = LINE_BOX_ORIGIN;
+  if (llX > coordMax) llX = coordMax;
+  if (llY > coordMax) llY = coordMax;
+
+  uint64_t offX = llX - LINE_BOX_ORIGIN;
+  uint64_t offY = llY - LINE_BOX_ORIGIN;
+
+  LineBox ret = offX | (offY << LINE_BOX_Y_SHIFT) |
+                (packLineBoxSize(urX - llX) << LINE_BOX_W_SHIFT) |
+                (packLineBoxSize(urY - llY) << LINE_BOX_H_SHIFT);
+  if (isArea) ret |= LINE_IS_AREA;
+  if (isInner) ret |= LINE_IS_INNER_AREA;
+  return ret;
+}
+
+// _____________________________________________________________________________
+uint64_t GeomCache::packLineBoxSize(int64_t size) {
+  uint64_t exp = 0;
+  while (exp < LINE_BOX_EXP_MASK && (int64_t(1) << exp) < size) exp++;
+  return exp;
+}
+
+// _____________________________________________________________________________
+int GeomCache::cmpQidToId(const void* a, const void* b) {
+  const auto* l = static_cast<const IdMapping*>(a);
+  const auto* r = static_cast<const IdMapping*>(b);
+  if (*l < *r) return -1;
+  if (*r < *l) return 1;
+  return 0;
+}
+
+// _____________________________________________________________________________
+const std::string& GeomCache::getFillQuery() const { return _config.fillQuery; }
 
 // _____________________________________________________________________________
 std::string GeomCache::getCountQuery() const {
@@ -62,12 +121,12 @@ std::string GeomCache::getCountQuery() const {
 }
 
 // _____________________________________________________________________________
-void GeomCache::parse(const char *c, size_t size) {
+void GeomCache::parse(const char* c, size_t size) {
   _loadStatusStage = _LoadStatusStages::Parse;
 
   _lastBytesReceived += size;
 
-  const char *start = c;
+  const char* start = c;
   while (c < start + size) {
     if (_raw.size() < 1000) _raw.push_back(*c);
     switch (_state) {
@@ -87,11 +146,11 @@ void GeomCache::parse(const char *c, size_t size) {
           if (_prev == _dangling && _lastQidToId.qid == 0) {
             IdMapping idm{0, _lastQidToId.id};
             _lastQidToId = idm;
-            _qidToIdF.write(reinterpret_cast<const char *>(&idm),
+            _qidToIdF.write(reinterpret_cast<const char*>(&idm),
                             sizeof(IdMapping));
             _qidToIdFSize++;
           } else {
-            const char *s = 0;
+            const char* s = 0;
             auto crsType = util::geo::getCRSType(_dangling.c_str(), &s);
             auto wktType = util::geo::getWKTType(s, &s);
             size_t i = 0;
@@ -99,10 +158,10 @@ void GeomCache::parse(const char *c, size_t size) {
             if (crsType != util::geo::CRSType::UNSUPPORTED) {
               if (wktType == util::geo::WKTType::COLLECTION) {
                 _curUniqueGeom++;
-                const auto &coll = util::geo::collectionFromWKTProj<double>(
+                const auto& coll = util::geo::collectionFromWKTProj<double>(
                     s, 0, &projD, crsType);
 
-                for (const auto &g : coll) {
+                for (const auto& g : coll) {
                   if (g.getType() == 0) addMultiPoint({g.getPoint()}, &i);
                   if (g.getType() == 1) addLineString(g.getLine(), &i);
                   if (g.getType() == 2) addPolygon(g.getPolygon(), &i);
@@ -114,31 +173,31 @@ void GeomCache::parse(const char *c, size_t size) {
                 }
               } else if (wktType == util::geo::WKTType::MULTIPOINT) {
                 _curUniqueGeom++;
-                const auto &mp =
+                const auto& mp =
                     multiPointFromWKTProj<double>(s, 0, &projD, crsType);
                 addMultiPoint(mp, &i);
               } else if (wktType == util::geo::WKTType::POINT) {
                 _curUniqueGeom++;
-                const auto &mp =
+                const auto& mp =
                     multiPointFromWKTProj<double>(s, 0, &projD, crsType);
                 addMultiPoint(mp, &i);
               } else if (wktType == util::geo::WKTType::MULTILINESTRING) {
                 _curUniqueGeom++;
-                const auto &ml =
+                const auto& ml =
                     multiLineFromWKTProj<double>(s, 0, &projD, crsType);
                 addMultiLineString(ml, &i);
               } else if (wktType == util::geo::WKTType::LINESTRING) {
                 _curUniqueGeom++;
-                const auto &l = lineFromWKTProj<double>(s, 0, &projD, crsType);
+                const auto& l = lineFromWKTProj<double>(s, 0, &projD, crsType);
                 addLineString(l, &i);
               } else if (wktType == util::geo::WKTType::MULTIPOLYGON) {
                 _curUniqueGeom++;
-                const auto &mp =
+                const auto& mp =
                     multiPolygonFromWKTProj<double>(s, 0, &projD, crsType);
                 addMultiPolygon(mp, &i);
               } else if (wktType == util::geo::WKTType::POLYGON) {
                 _curUniqueGeom++;
-                const auto &poly =
+                const auto& poly =
                     polygonFromWKTProj<double>(s, 0, &projD, crsType);
                 addPolygon(poly, &i);
               }
@@ -149,7 +208,7 @@ void GeomCache::parse(const char *c, size_t size) {
               IdMapping idm{0,
                             ID_TYPE{std::numeric_limits<RAW_ID_TYPE>::max()}};
               _lastQidToId = idm;
-              _qidToIdF.write(reinterpret_cast<const char *>(&idm),
+              _qidToIdF.write(reinterpret_cast<const char*>(&idm),
                               sizeof(IdMapping));
               _qidToIdFSize++;
             }
@@ -177,7 +236,7 @@ void GeomCache::parse(const char *c, size_t size) {
         }
         {
           auto end =
-              static_cast<const char *>(memchr(c, '\n', size - (c - start)));
+              static_cast<const char*>(memchr(c, '\n', size - (c - start)));
           if (end) {
             _dangling.append(c, end - c);
             c = end;
@@ -246,7 +305,7 @@ size_t GeomCache::getTotalProgress() { return _totalSize; }
 size_t GeomCache::getCurrentProgress() { return _curRow; }
 
 // _____________________________________________________________________________
-void GeomCache::parseIds(const char *c, size_t size) {
+void GeomCache::parseIds(const char* c, size_t size) {
   for (size_t i = 0; i < size; i++) {
     if (_raw.size() < 1000) _raw.push_back(c[i]);
     _curId.bytes[_curByte] = c[i];
@@ -264,45 +323,45 @@ void GeomCache::parseIds(const char *c, size_t size) {
                   << " points), " << _geometryDuplicates << " duplicates)";
       }
 
-      if (_curIdRow < _qidToId.size() && _qidToId[_curIdRow].qid == 0) {
-        // if we have two consecutive and equivalent QLever ids, the geometry
-        // was returned multiple times in the fill query. This can happen if the
-        // same WKT string is used in multiple distinct objects, but then stored
-        // in qlever using the same internal qlever ID. To avoid a false multi-
-        // plication of results (all geoms of matching qlever ID are joined), we
-        // set such repeated qlever IDs to an unused dummy value.
-        if (_lastQid == _curId.val) {
+      // if we have two consecutive and equivalent QLever ids, the geometry
+      // was returned multiple times in the fill query. This can happen if the
+      // same WKT string is used in multiple distinct objects, but then stored
+      // in qlever using the same internal qlever ID. To avoid a false multi-
+      // plication of results (all geoms of matching qlever ID are joined), we
+      // drop all geometries of such a repeated row.
+      bool duplicate = false;
+
+      // the first geometry of a row always has a preliminary qlever id of 0
+      if (_hasNextPlaceholder && _nextPlaceholder.qid == 0) {
+        duplicate = _lastQid == _curId.val;
+        if (duplicate) {
           LOG(DEBUG) << "Found duplicate internal qlever ID " << _curId.val
                      << " for row " << _curRow
                      << ", ignoring this geometry duplicate!";
-          _qidToId[_curIdRow].qid = -1;
           _geometryDuplicates++;
         } else {
-          _qidToId[_curIdRow].qid = _curId.val;
+          writeQidToId({_curId.val, _nextPlaceholder.id});
         }
         _lastQid = _curId.val;
-        if (_curId.val > _maxQid) _maxQid = _curId.val;
+        readPlaceholder();
       } else {
         LOG(WARN) << "The results for the binary IDs are out of sync.";
       }
 
       // if a qlever entity contained multiple geometries (MULTILINESTRING,
-      // MULTIPOLYGON, MULTIPOINT), they appear consecutively in
-      // _qidToId; continuation geometries are marked by a
-      // preliminary qlever ID of 1, while the first geometry always has a
-      // preliminary id of 0
-      while (_curIdRow + 1 < _qidToId.size() - 1 &&
-             _qidToId[_curIdRow + 1].qid == 1) {
-        _qidToId[++_curIdRow].qid = _curId.val;
+      // MULTIPOLYGON, MULTIPOINT), they appear consecutively in the
+      // placeholders; continuation geometries are marked by a preliminary
+      // qlever ID of 1. They are dropped with their row if it is a duplicate.
+      while (_hasNextPlaceholder && _nextPlaceholder.qid == 1) {
+        if (!duplicate) writeQidToId({_curId.val, _nextPlaceholder.id});
+        readPlaceholder();
       }
-
-      _curIdRow++;
     }
   }
 }
 
 // _____________________________________________________________________________
-void GeomCache::parseCount(const char *c, size_t size) {
+void GeomCache::parseCount(const char* c, size_t size) {
   for (size_t i = 0; i < size; i++) {
     if (_raw.size() < 1000) _raw.push_back(c[i]);
     if (c[i] == '\n') _state = IN_ROW;
@@ -318,7 +377,7 @@ size_t GeomCache::requestSize() {
   _raw.clear();
   _raw.reserve(1000);
 
-  const std::string &countQuery = getCountQuery();
+  const std::string& countQuery = getCountQuery();
   LOG(INFO) << "[GEOMCACHE] Count query to obtain the number of geometries:"
             << std::endl
             << countQuery;
@@ -327,8 +386,8 @@ size_t GeomCache::requestSize() {
   try {
     performCurlRequest(
         _config.backend, flds, "text/tab-separated-values", "",
-        [this](const char *c, size_t n) { parseCount(c, n); }, &_raw);
-  } catch (const std::exception &e) {
+        [this](const char* c, size_t n) { parseCount(c, n); }, &_raw);
+  } catch (const std::exception& e) {
     LOG(ERROR) << "[GEOMCACHE] Count query failed: " << e.what();
     return 0;
   }
@@ -352,7 +411,7 @@ void GeomCache::requestPart(size_t offset) {
   auto flds = queryFields(getFillQuery(), offset, 10000000);
   performCurlRequest(
       _config.backend, flds, "text/tab-separated-values", "",
-      [this](const char *c, size_t n) { parse(c, n); }, &_raw);
+      [this](const char* c, size_t n) { parse(c, n); }, &_raw);
 }
 
 // _____________________________________________________________________________
@@ -367,10 +426,10 @@ void GeomCache::request() {
   }
 
   _state = IN_HEADER;
-  _points.clear();
-  _lines.clear();
-  _linePoints.clear();
-  _qidToId.clear();
+  _points.close();
+  _qidToId.close();
+  closeQidToIdOut();
+  closeLinePoints();
 
   _lastQidToId = {std::numeric_limits<QLEVER_ID_TYPE>::max(),
                   ID_TYPE{std::numeric_limits<RAW_ID_TYPE>::max()}};
@@ -378,41 +437,28 @@ void GeomCache::request() {
   _raw.clear();
   _raw.reserve(1000);
 
-  char *pointsFName = strdup("pointsXXXXXX");
-  int i = mkstemp(pointsFName);
-  if (i == -1) throw std::runtime_error("Could not create temporary file");
-  close(i);
-  _pointsF.open(pointsFName, std::ios::out | std::ios::in | std::ios::binary);
+  auto mode = std::ios::out | std::ios::in | std::ios::binary;
 
-  char *linePointsFName = strdup("linepointsXXXXXX");
-  i = mkstemp(linePointsFName);
-  if (i == -1) throw std::runtime_error("Could not create temporary file");
-  close(i);
-  _linePointsF.open(linePointsFName,
-                    std::ios::out | std::ios::in | std::ios::binary);
+  std::string pointsFName;
+  _pointsTmpFd = util::getTmpF(_cacheDir, "points", "", &pointsFName);
+  _pointsF.open(pointsFName, mode);
+  unlink(pointsFName.c_str());
 
-  char *linesFName = strdup("linesXXXXXX");
-  i = mkstemp(linesFName);
-  if (i == -1) throw std::runtime_error("Could not create temporary file");
-  close(i);
-  _linesF.open(linesFName, std::ios::out | std::ios::in | std::ios::binary);
+  std::string linePointsFName;
+  _linePointsTmpFd =
+      util::getTmpF(_cacheDir, "linepoints", "", &linePointsFName);
+  _linePointsF.open(linePointsFName, mode);
+  unlink(linePointsFName.c_str());
 
-  char *qidToIdFName = strdup("qidtoidXXXXXX");
-  i = mkstemp(qidToIdFName);
-  if (i == -1) throw std::runtime_error("Could not create temporary file");
-  close(i);
-  _qidToIdF.open(qidToIdFName, std::ios::out | std::ios::in | std::ios::binary);
+  std::string linesFName;
+  _linesTmpFd = util::getTmpF(_cacheDir, "lines", "", &linesFName);
+  _linesF.open(linesFName, mode);
+  unlink(linesFName.c_str());
 
-  // immediately unlink
-  unlink(pointsFName);
-  unlink(linePointsFName);
-  unlink(linesFName);
-  unlink(qidToIdFName);
-
-  free(pointsFName);
-  free(linePointsFName);
-  free(linesFName);
-  free(qidToIdFName);
+  std::string qidToIdFName;
+  _qidToIdOutFd = util::getTmpF(_cacheDir, "qidtoid", "", &qidToIdFName);
+  _qidToIdF.open(qidToIdFName, mode);
+  unlink(qidToIdFName.c_str());
 
   _pointsFSize = 0;
   _linePointsFSize = 0;
@@ -443,53 +489,38 @@ void GeomCache::request() {
 
   LOG(INFO) << "[GEOMCACHE] Building vectors...";
 
-  checkMem(sizeof(util::geo::FPoint) * _pointsFSize, _maxMemory);
-  _points.resize(_pointsFSize);
-  _pointsF.seekg(0);
-  _pointsF.read(reinterpret_cast<char *>(&_points[0]),
-                sizeof(util::geo::FPoint) * _pointsFSize);
   _pointsF.close();
 
-  checkMem(sizeof(util::geo::Point<int16_t>) * _linePointsFSize, _maxMemory);
-  _linePoints.resize(_linePointsFSize);
-  _linePointsF.seekg(0);
-  _linePointsF.read(reinterpret_cast<char *>(&_linePoints[0]),
-                    sizeof(util::geo::Point<int16_t>) * _linePointsFSize);
   _linePointsF.close();
-
-  checkMem(sizeof(size_t) * _linesFSize, _maxMemory);
-  _lines.resize(_linesFSize);
-  _linesF.seekg(0);
-  _linesF.read(reinterpret_cast<char *>(&_lines[0]),
-               sizeof(size_t) * _linesFSize);
   _linesF.close();
-
-  checkMem(sizeof(IdMapping) * _qidToIdFSize, _maxMemory);
-  _qidToId.resize(_qidToIdFSize);
-  _qidToIdF.seekg(0);
-  _qidToIdF.read(reinterpret_cast<char *>(&_qidToId[0]),
-                 sizeof(IdMapping) * _qidToIdFSize);
-  _qidToIdF.close();
 
   LOG(INFO) << "[GEOMCACHE] Done";
   LOG(INFO) << "[GEOMCACHE] Received " << _curUniqueGeom << " unique geoms ("
             << _geometryDuplicates << " geometry duplicates transferred)";
-  LOG(INFO) << "[GEOMCACHE] Received " << _points.size() << " points and "
-            << _lines.size() << " lines";
+  LOG(INFO) << "[GEOMCACHE] Received " << _pointsFSize << " points and "
+            << _linesFSize << " lines";
 }
 
 // _____________________________________________________________________________
 void GeomCache::requestIds() {
   _loadStatusStage = _LoadStatusStages::ParseIds;
 
+  LOG(INFO) << "[GEOMCACHE] Query is " << getFillQuery();
+
   _curByte = 0;
   _curRow = 0;
-  _curIdRow = 0;
   _curUniqueGeom = 0;
-  _maxQid = 0;
   _lastQid = -1;
 
-  LOG(INFO) << "[GEOMCACHE] Query is " << getFillQuery();
+  // read back the placeholders written by request()
+  _qidToIdF.clear();
+  _qidToIdF.seekg(0);
+  _placeholdersRead = 0;
+  readPlaceholder();
+
+  _qidToIdOutSize = 0;
+  _qidToIdOutSorted = true;
+  _qidToIdOutBuf.reserve(QID_TO_ID_OUT_BUF);
 
   size_t lastNum = -1;
 
@@ -506,12 +537,94 @@ void GeomCache::requestIds() {
   }
 
   LOG(INFO) << "[GEOMCACHE] Received " << _curRow << " rows";
-  LOG(INFO) << "[GEOMCACHE] Done";
 
-  // sorting by qlever id
-  LOG(INFO) << "[GEOMCACHE] Sorting results by qlever ID...";
-  std::stable_sort(_qidToId.begin(), _qidToId.end());
-  LOG(INFO) << "[GEOMCACHE] ... done";
+  flushQidToIdOut();
+  std::vector<IdMapping>().swap(_qidToIdOutBuf);
+
+  if (_hasNextPlaceholder) {
+    LOG(WARN) << "[GEOMCACHE] " << (_qidToIdFSize - _placeholdersRead + 1)
+              << " geometries did not receive a qlever ID";
+  }
+  _qidToIdF.close();
+  _hasNextPlaceholder = false;
+
+  if (_qidToIdOutSorted) {
+    LOG(INFO) << "[GEOMCACHE] Results were already sorted by qlever ID";
+  } else {
+    LOG(WARN) << "[GEOMCACHE] Results were not sorted by qlever ID, sorting "
+              << _qidToIdOutSize << " entries...";
+
+    int sortedFd = util::getTmpFUnlinked(_cacheDir, "qidtoidsorted");
+    size_t numThreads = std::max<size_t>(
+        1, std::min<size_t>(4, std::thread::hardware_concurrency()));
+    size_t maxMem = std::min<size_t>(_maxMemory, QID_TO_ID_SORT_MEM);
+    if (util::externalSort(_qidToIdOutFd, sortedFd, sizeof(IdMapping),
+                           _qidToIdOutSize, numThreads, maxMem,
+                           cmpQidToId) < 0) {
+      close(sortedFd);
+      throw std::runtime_error("Could not sort qlever IDs on disk");
+    }
+
+    close(_qidToIdOutFd);
+    _qidToIdOutFd = sortedFd;
+
+    LOG(INFO) << "[GEOMCACHE] ... done";
+  }
+
+  LOG(INFO) << "[GEOMCACHE] Done";
+}
+
+// _____________________________________________________________________________
+void GeomCache::readPlaceholder() {
+  _hasNextPlaceholder = false;
+  if (_placeholdersRead >= _qidToIdFSize) return;
+
+  _qidToIdF.read(reinterpret_cast<char*>(&_nextPlaceholder), sizeof(IdMapping));
+  if (!_qidToIdF) {
+    LOG(WARN) << "[GEOMCACHE] Could not read geometry placeholder "
+              << _placeholdersRead;
+    return;
+  }
+  _placeholdersRead++;
+  _hasNextPlaceholder = true;
+}
+
+// _____________________________________________________________________________
+void GeomCache::writeQidToId(const IdMapping& idm) {
+  if (_qidToIdOutSize > 0 && idm.qid < _qidToIdOutLastQid) {
+    _qidToIdOutSorted = false;
+  }
+  _qidToIdOutLastQid = idm.qid;
+  _qidToIdOutSize++;
+
+  _qidToIdOutBuf.push_back(idm);
+  if (_qidToIdOutBuf.size() >= QID_TO_ID_OUT_BUF) flushQidToIdOut();
+}
+
+// _____________________________________________________________________________
+void GeomCache::flushQidToIdOut() {
+  if (_qidToIdOutSize > _placeholdersRead) {
+    throw std::logic_error("qlever ID entries overtook their placeholders");
+  }
+
+  size_t bytes = _qidToIdOutBuf.size() * sizeof(IdMapping);
+  size_t pos = (_qidToIdOutSize - _qidToIdOutBuf.size()) * sizeof(IdMapping);
+  ssize_t r = util::pwriteAll(
+      _qidToIdOutFd,
+      reinterpret_cast<const unsigned char*>(_qidToIdOutBuf.data()), bytes,
+      pos);
+  if (r != static_cast<ssize_t>(bytes)) {
+    throw std::runtime_error(std::string("Could not write qlever IDs: ") +
+                             strerror(errno));
+  }
+  _qidToIdOutBuf.clear();
+}
+
+// _____________________________________________________________________________
+void GeomCache::closeQidToIdOut() {
+  if (_qidToIdOutFd >= 0) close(_qidToIdOutFd);
+  _qidToIdOutFd = -1;
+  _qidToIdOutSize = 0;
 }
 
 // _____________________________________________________________________________
@@ -519,7 +632,7 @@ void GeomCache::requestIdPart(size_t offset) {
   auto flds = queryFields(getFillQuery(), offset, 100000000);
   performCurlRequest(
       _config.backend, flds, "application/octet-stream", "",
-      [this](const char *c, size_t n) { parseIds(c, n); }, &_raw);
+      [this](const char* c, size_t n) { parseIds(c, n); }, &_raw);
 }
 
 // _____________________________________________________________________________
@@ -536,7 +649,7 @@ std::string GeomCache::queryFields(std::string query, size_t offset,
   }
 
   // TODO: dont spin up an entire CURL instance here, is this necessary?
-  CURL *curl = curl_easy_init();
+  CURL* curl = curl_easy_init();
   auto esc = curl_easy_escape(curl, query.c_str(), query.size());
 
   ss << "send=" << std::to_string(MAXROWS) << "&query=" << esc;
@@ -548,11 +661,11 @@ std::string GeomCache::queryFields(std::string query, size_t offset,
 }
 
 // _____________________________________________________________________________
-void GeomCache::addMultiPoint(const util::geo::MultiPoint<double> &mp,
-                              size_t *i) {
-  for (const auto &point : mp) {
+void GeomCache::addMultiPoint(const util::geo::MultiPoint<double>& mp,
+                              size_t* i) {
+  for (const auto& point : mp) {
     FPoint fpoint{point.getX(), point.getY()};
-    _pointsF.write(reinterpret_cast<const char *>(&fpoint),
+    _pointsF.write(reinterpret_cast<const char*>(&fpoint),
                    sizeof(util::geo::FPoint));
     _pointsFSize++;
     if (_pointsFSize >= I_OFFSET) {
@@ -562,18 +675,18 @@ void GeomCache::addMultiPoint(const util::geo::MultiPoint<double> &mp,
     }
     IdMapping idm{*i == 0 ? 0 : 1, ID_TYPE{_pointsFSize - 1}};
     _lastQidToId = idm;
-    _qidToIdF.write(reinterpret_cast<const char *>(&idm), sizeof(IdMapping));
+    _qidToIdF.write(reinterpret_cast<const char*>(&idm), sizeof(IdMapping));
     _qidToIdFSize++;
     (*i)++;
   }
 }
 
 // _____________________________________________________________________________
-void GeomCache::addMultiPolygon(const util::geo::MultiPolygon<double> &mp,
-                                size_t *i) {
-  for (const auto &poly : mp) {
+void GeomCache::addMultiPolygon(const util::geo::MultiPolygon<double>& mp,
+                                size_t* i) {
+  for (const auto& poly : mp) {
     if (poly.getOuter().size() != 0) {
-      _linesF.write(reinterpret_cast<const char *>(&_linePointsFSize),
+      _linesF.write(reinterpret_cast<const char*>(&_linePointsFSize),
                     sizeof(size_t));
       _linesFSize++;
       insertLine(poly.getOuter(), true);
@@ -582,20 +695,21 @@ void GeomCache::addMultiPolygon(const util::geo::MultiPolygon<double> &mp,
           std::numeric_limits<RAW_ID_TYPE>::max() - I_OFFSET) {
         std::stringstream ss;
         ss << "Maximum number of non-point objects ("
-           << std::numeric_limits<RAW_ID_TYPE>::max() - I_OFFSET << ") exceeded.";
+           << std::numeric_limits<RAW_ID_TYPE>::max() - I_OFFSET
+           << ") exceeded.";
         throw std::runtime_error(ss.str());
       }
 
       IdMapping idm{*i == 0 ? 0 : 1, ID_TYPE{I_OFFSET + _linesFSize - 1}};
       _lastQidToId = idm;
-      _qidToIdF.write(reinterpret_cast<const char *>(&idm), sizeof(IdMapping));
+      _qidToIdF.write(reinterpret_cast<const char*>(&idm), sizeof(IdMapping));
       _qidToIdFSize++;
       (*i)++;
     }
 
-    for (const auto &line : poly.getInners()) {
+    for (const auto& line : poly.getInners()) {
       if (line.size() != 0) {
-        _linesF.write(reinterpret_cast<const char *>(&_linePointsFSize),
+        _linesF.write(reinterpret_cast<const char*>(&_linePointsFSize),
                       sizeof(size_t));
         _linesFSize++;
         insertLine(line, true, true);
@@ -611,8 +725,7 @@ void GeomCache::addMultiPolygon(const util::geo::MultiPolygon<double> &mp,
 
         IdMapping idm{*i == 0 ? 0 : 1, ID_TYPE{I_OFFSET + _linesFSize - 1}};
         _lastQidToId = idm;
-        _qidToIdF.write(reinterpret_cast<const char *>(&idm),
-                        sizeof(IdMapping));
+        _qidToIdF.write(reinterpret_cast<const char*>(&idm), sizeof(IdMapping));
         _qidToIdFSize++;
         (*i)++;
       }
@@ -621,9 +734,9 @@ void GeomCache::addMultiPolygon(const util::geo::MultiPolygon<double> &mp,
 }
 
 // _____________________________________________________________________________
-void GeomCache::addLineString(const util::geo::Line<double> &line, size_t *i) {
+void GeomCache::addLineString(const util::geo::Line<double>& line, size_t* i) {
   if (line.size() != 0) {
-    _linesF.write(reinterpret_cast<const char *>(&_linePointsFSize),
+    _linesF.write(reinterpret_cast<const char*>(&_linePointsFSize),
                   sizeof(size_t));
     _linesFSize++;
     insertLine(line, false);
@@ -637,18 +750,18 @@ void GeomCache::addLineString(const util::geo::Line<double> &line, size_t *i) {
 
     IdMapping idm{*i == 0 ? 0 : 1, ID_TYPE{I_OFFSET + _linesFSize - 1}};
     _lastQidToId = idm;
-    _qidToIdF.write(reinterpret_cast<const char *>(&idm), sizeof(IdMapping));
+    _qidToIdF.write(reinterpret_cast<const char*>(&idm), sizeof(IdMapping));
     _qidToIdFSize++;
     (*i)++;
   }
 }
 
 // _____________________________________________________________________________
-void GeomCache::addMultiLineString(const util::geo::MultiLine<double> &ml,
-                                   size_t *i) {
-  for (const auto &line : ml) {
+void GeomCache::addMultiLineString(const util::geo::MultiLine<double>& ml,
+                                   size_t* i) {
+  for (const auto& line : ml) {
     if (line.size() != 0) {
-      _linesF.write(reinterpret_cast<const char *>(&_linePointsFSize),
+      _linesF.write(reinterpret_cast<const char*>(&_linePointsFSize),
                     sizeof(size_t));
       _linesFSize++;
       insertLine(line, false);
@@ -664,7 +777,7 @@ void GeomCache::addMultiLineString(const util::geo::MultiLine<double> &ml,
 
       IdMapping idm{*i == 0 ? 0 : 1, ID_TYPE{I_OFFSET + _linesFSize - 1}};
       _lastQidToId = idm;
-      _qidToIdF.write(reinterpret_cast<const char *>(&idm), sizeof(IdMapping));
+      _qidToIdF.write(reinterpret_cast<const char*>(&idm), sizeof(IdMapping));
       _qidToIdFSize++;
       (*i)++;
     }
@@ -672,9 +785,9 @@ void GeomCache::addMultiLineString(const util::geo::MultiLine<double> &ml,
 }
 
 // _____________________________________________________________________________
-void GeomCache::addPolygon(const util::geo::Polygon<double> &poly, size_t *i) {
+void GeomCache::addPolygon(const util::geo::Polygon<double>& poly, size_t* i) {
   if (poly.getOuter().size() != 0) {
-    _linesF.write(reinterpret_cast<const char *>(&_linePointsFSize),
+    _linesF.write(reinterpret_cast<const char*>(&_linePointsFSize),
                   sizeof(size_t));
     _linesFSize++;
     insertLine(poly.getOuter(), true);
@@ -688,14 +801,14 @@ void GeomCache::addPolygon(const util::geo::Polygon<double> &poly, size_t *i) {
 
     IdMapping idm{*i == 0 ? 0 : 1, ID_TYPE{I_OFFSET + _linesFSize - 1}};
     _lastQidToId = idm;
-    _qidToIdF.write(reinterpret_cast<const char *>(&idm), sizeof(IdMapping));
+    _qidToIdF.write(reinterpret_cast<const char*>(&idm), sizeof(IdMapping));
     _qidToIdFSize++;
     (*i)++;
   }
 
-  for (const auto &inner : poly.getInners()) {
+  for (const auto& inner : poly.getInners()) {
     if (inner.size() != 0) {
-      _linesF.write(reinterpret_cast<const char *>(&_linePointsFSize),
+      _linesF.write(reinterpret_cast<const char*>(&_linePointsFSize),
                     sizeof(size_t));
       _linesFSize++;
       insertLine(inner, true, true);
@@ -711,7 +824,7 @@ void GeomCache::addPolygon(const util::geo::Polygon<double> &poly, size_t *i) {
 
       IdMapping idm{*i == 0 ? 0 : 1, ID_TYPE{I_OFFSET + _linesFSize - 1}};
       _lastQidToId = idm;
-      _qidToIdF.write(reinterpret_cast<const char *>(&idm), sizeof(IdMapping));
+      _qidToIdF.write(reinterpret_cast<const char*>(&idm), sizeof(IdMapping));
       _qidToIdFSize++;
       (*i)++;
     }
@@ -720,66 +833,35 @@ void GeomCache::addPolygon(const util::geo::Polygon<double> &poly, size_t *i) {
 
 // _____________________________________________________________________________
 std::pair<std::vector<std::pair<GID_TYPE, ROW_TYPE>>, size_t>
-GeomCache::getRelObjects(const std::vector<IdMapping> &ids) const {
+GeomCache::getRelObjects(const std::vector<IdMapping>& ids) const {
   // (geom id, result row)
   std::vector<std::pair<GID_TYPE, ROW_TYPE>> ret;
-
-  // in most cases, the return size will be exactly the size of the ids set
-  ret.reserve(ids.size());
 
   // only counts multi-geometries once
   size_t numObjects = 0;
 
-  size_t i = 0;
-  size_t j = 0;
+  if (!_qidToId.isOpen()) return {ret, numObjects};  // no cache loaded
 
-  while (i < ids.size() && j < _qidToId.size()) {
-    if (ids[i].qid == _qidToId[j].qid) {
-      size_t prefJ = j;
+  // in most cases, the return size will be exactly the size of the ids set
+  ret.reserve(ids.size());
 
-      while (j < _qidToId.size() && ids[i].qid == _qidToId[j].qid) {
-        if (ret.size() == 0 || ret.back().second != ids[i].id) numObjects++;
-        ret.push_back(
-            {GID_TYPE{_qidToId[j].id.val()}, ROW_TYPE{ids[i].id.val()}});
-        j++;
-      }
-
-      j = prefJ;
-      i++;
-    } else if (ids[i].qid < _qidToId[j].qid) {
-      i++;
-    } else {
-      size_t gallop = 1;
-      do {
-        if (j + gallop >= _qidToId.size()) {
-          j = std::lower_bound(_qidToId.begin() + j + gallop / 2,
-                               _qidToId.end(), ids[i]) -
-              _qidToId.begin();
-          break;
-        }
-
-        if (_qidToId[j + gallop].qid >= ids[i].qid) {
-          j = std::lower_bound(_qidToId.begin() + j + gallop / 2,
-                               _qidToId.begin() + j + gallop, ids[i]) -
-              _qidToId.begin();
-          break;
-        }
-
-        gallop *= 2;
-
-      } while (true);
-    }
-  }
+  auto cursor = _qidToId.cursor();
+  util::mergeJoin(cursor, ids,
+                  [&](const IdMapping& geom, const IdMapping& res) {
+                    ROW_TYPE row{res.id.val()};
+                    if (ret.empty() || ret.back().second != row) numObjects++;
+                    ret.push_back({GID_TYPE{geom.id.val()}, row});
+                  });
 
   return {ret, numObjects};
 }
 
 // _____________________________________________________________________________
-void GeomCache::insertLine(const util::geo::DLine &lR, bool isArea,
+void GeomCache::insertLine(const util::geo::DLine& lR, bool isArea,
                            bool isInner) {
   // we also add the line's bounding box here to also
   // compress that
-  const auto &bbox = util::geo::getBoundingBox(lR);
+  const auto& bbox = util::geo::getBoundingBox(lR);
 
   // this is the THRESHOLD from Server.cpp
   auto l = lR;
@@ -792,7 +874,7 @@ void GeomCache::insertLine(const util::geo::DLine &lR, bool isArea,
 
   if (mainX != 0 || mainY != 0) {
     util::geo::Point<int16_t> p{mCoord(mainX), mCoord(mainY)};
-    _linePointsF.write(reinterpret_cast<const char *>(&p),
+    _linePointsF.write(reinterpret_cast<const char*>(&p),
                        sizeof(util::geo::Point<int16_t>));
     _linePointsFSize++;
   }
@@ -804,7 +886,7 @@ void GeomCache::insertLine(const util::geo::DLine &lR, bool isArea,
       (bbox.getLowerLeft().getY() * 10.0) - mainY * M_COORD_GRANULARITY;
 
   util::geo::Point<int16_t> p{minorXLoc, minorYLoc};
-  _linePointsF.write(reinterpret_cast<const char *>(&p),
+  _linePointsF.write(reinterpret_cast<const char*>(&p),
                      sizeof(util::geo::Point<int16_t>));
   _linePointsFSize++;
 
@@ -820,17 +902,17 @@ void GeomCache::insertLine(const util::geo::DLine &lR, bool isArea,
     mainY = mainYLoc;
 
     util::geo::Point<int16_t> p{mCoord(mainX), mCoord(mainY)};
-    _linePointsF.write(reinterpret_cast<const char *>(&p),
+    _linePointsF.write(reinterpret_cast<const char*>(&p),
                        sizeof(util::geo::Point<int16_t>));
     _linePointsFSize++;
   }
   p = util::geo::Point<int16_t>{minorXLoc, minorYLoc};
-  _linePointsF.write(reinterpret_cast<const char *>(&p),
+  _linePointsF.write(reinterpret_cast<const char*>(&p),
                      sizeof(util::geo::Point<int16_t>));
   _linePointsFSize++;
 
   // add line points
-  for (const auto &p : l) {
+  for (const auto& p : l) {
     mainXLoc = (p.getX() * 10.0) / M_COORD_GRANULARITY;
     mainYLoc = (p.getY() * 10.0) / M_COORD_GRANULARITY;
 
@@ -839,7 +921,7 @@ void GeomCache::insertLine(const util::geo::DLine &lR, bool isArea,
       mainY = mainYLoc;
 
       util::geo::Point<int16_t> p{mCoord(mainX), mCoord(mainY)};
-      _linePointsF.write(reinterpret_cast<const char *>(&p),
+      _linePointsF.write(reinterpret_cast<const char*>(&p),
                          sizeof(util::geo::Point<int16_t>));
       _linePointsFSize++;
     }
@@ -848,14 +930,14 @@ void GeomCache::insertLine(const util::geo::DLine &lR, bool isArea,
     int16_t minorYLoc = (p.getY() * 10.0) - mainYLoc * M_COORD_GRANULARITY;
 
     util::geo::Point<int16_t> pp{minorXLoc, minorYLoc};
-    _linePointsF.write(reinterpret_cast<const char *>(&pp),
+    _linePointsF.write(reinterpret_cast<const char*>(&pp),
                        sizeof(util::geo::Point<int16_t>));
     _linePointsFSize++;
   }
 
   // add closing point for area
   if (isArea && l.size()) {
-    const auto &p = l.front();
+    const auto& p = l.front();
     mainXLoc = (p.getX() * 10.0) / M_COORD_GRANULARITY;
     mainYLoc = (p.getY() * 10.0) / M_COORD_GRANULARITY;
 
@@ -864,7 +946,7 @@ void GeomCache::insertLine(const util::geo::DLine &lR, bool isArea,
       mainY = mainYLoc;
 
       util::geo::Point<int16_t> p{mCoord(mainX), mCoord(mainY)};
-      _linePointsF.write(reinterpret_cast<const char *>(&p),
+      _linePointsF.write(reinterpret_cast<const char*>(&p),
                          sizeof(util::geo::Point<int16_t>));
       _linePointsFSize++;
     }
@@ -873,7 +955,7 @@ void GeomCache::insertLine(const util::geo::DLine &lR, bool isArea,
     int16_t minorYLoc = (p.getY() * 10.0) - mainYLoc * M_COORD_GRANULARITY;
 
     util::geo::Point<int16_t> pp{minorXLoc, minorYLoc};
-    _linePointsF.write(reinterpret_cast<const char *>(&pp),
+    _linePointsF.write(reinterpret_cast<const char*>(&pp),
                        sizeof(util::geo::Point<int16_t>));
     _linePointsFSize++;
   }
@@ -884,48 +966,134 @@ void GeomCache::insertLine(const util::geo::DLine &lR, bool isArea,
     util::geo::Point<int16_t> p{mCoord(0), mCoord(0)};
     if (isInner) p = {mCoord(1), mCoord(1)};
 
-    _linePointsF.write(reinterpret_cast<const char *>(&p),
+    _linePointsF.write(reinterpret_cast<const char*>(&p),
                        sizeof(util::geo::Point<int16_t>));
     _linePointsFSize++;
   }
 }
 
 // _____________________________________________________________________________
-util::geo::DBox GeomCache::getLineBBox(LINEID_TYPE lineId) const {
-  util::geo::DBox ret;
-  size_t start = getLine(lineId);
+void GeomCache::readLinePoints(LINEID_TYPE lineId, LinePoints* buf) const {
+  size_t id = lineId;
+  size_t startEnd[2] = {0, _linePoints.size()};
+  _lines.read(id, id + 1 < _lines.size() ? 2 : 1, startEnd);
+  if (startEnd[1] < startEnd[0]) throw std::runtime_error("Corrupted cache file");
 
-  bool s = false;
-
-  double mainX = 0;
-  double mainY = 0;
-  for (size_t i = start; i < start + 4; i++) {
-    // extract real geom
-    const auto &cur = _linePoints[i];
-
-    if (isMCoord(cur.getX())) {
-      mainX = rmCoord(cur.getX());
-      mainY = rmCoord(cur.getY());
-      continue;
-    }
-
-    util::geo::DPoint curP((mainX * M_COORD_GRANULARITY + cur.getX()) / 10.0,
-                           (mainY * M_COORD_GRANULARITY + cur.getY()) / 10.0);
-
-    if (!s) {
-      ret.setLowerLeft(curP);
-      s = true;
-    } else {
-      ret.setUpperRight(curP);
-      return ret;
-    }
-  }
-
-  return ret;
+  buf->resize(startEnd[1] - startEnd[0]);
+  _linePoints.read(startEnd[0], startEnd[1] - startEnd[0], buf->data());
 }
 
 // _____________________________________________________________________________
-std::string GeomCache::indexHashFromDisk(const std::string &fname) {
+void GeomCache::readPoints(
+    const std::vector<std::pair<GID_TYPE, ROW_TYPE>>& objs,
+    std::vector<util::geo::FPoint, util::no_init_allocator<util::geo::FPoint>>*
+        out) const {
+  out->resize(objs.size());
+
+  std::vector<std::pair<size_t, size_t>> ids;
+  for (size_t i = 0; i < objs.size(); i++) {
+    if (objs[i].first < I_OFFSET) ids.push_back({objs[i].first, i});
+  }
+  std::sort(ids.begin(), ids.end());
+
+  auto cursor = _points.cursor();
+  for (const auto& id : ids) (*out)[id.second] = cursor.at(id.first);
+}
+
+// _____________________________________________________________________________
+void GeomCache::openLinePoints(const std::string& fname, size_t linePointsOff,
+                               size_t numLinePoints, size_t linesOff,
+                               size_t numLines) {
+  closeLinePoints();
+  _linePoints.open(fname, linePointsOff, numLinePoints);
+  _lines.open(fname, linesOff, numLines);
+
+  buildLineMetas();
+}
+
+// _____________________________________________________________________________
+void GeomCache::closeLinePoints() {
+  _linePoints.close();
+  _lines.close();
+  if (_pointsTmpFd >= 0) close(_pointsTmpFd);
+  if (_linePointsTmpFd >= 0) close(_linePointsTmpFd);
+  if (_linesTmpFd >= 0) close(_linesTmpFd);
+  _pointsTmpFd = -1;
+  _linePointsTmpFd = -1;
+  _linesTmpFd = -1;
+  _lineBoxes.clear();
+}
+
+// _____________________________________________________________________________
+void GeomCache::buildLineMetas() {
+  const size_t n = _lines.size();
+  checkMem(sizeof(LineBox) * n, _maxMemory);
+  _lineBoxes.resize(n);
+
+  const size_t CHUNK = 64 * 1024;
+
+  std::atomic<bool> failed(false);
+
+#pragma omp parallel for schedule(dynamic)
+  for (size_t from = 0; from < n; from += CHUNK) {
+    if (failed) continue;  // unspin
+
+    size_t to = std::min(n, from + CHUNK);
+
+    std::vector<size_t> starts(to - from + 1, _linePoints.size());
+
+    try {
+      _lines.read(from, to - from + (to < n ? 1 : 0), starts.data());
+    } catch (...) {
+      failed = true;
+      continue;
+    }
+
+    auto cursor = _linePoints.cursor();
+
+    for (size_t i = from; i < to; i++) {
+      size_t start = starts[i - from];
+      size_t len = starts[i - from + 1] - start;
+      util::geo::Point<int16_t> p[4], last(0, 0);
+      size_t numFirst = std::min<size_t>(4, len);
+      try {
+        // first 4 points are bbox, last point is area/inner area flag
+        for (size_t k = 0; k < numFirst; k++) p[k] = cursor.at(start + k);
+        if (len) last = cursor.at(start + len - 1);
+      } catch (...) {
+        failed = true;
+        break;
+      }
+
+      util::geo::I32Point main(0, 0);
+      util::geo::I32Box box({0, 0}, {0, 0});
+      size_t c = 0;
+      for (size_t k = 0; k < std::min<size_t>(4, len) && c < 2; k++) {
+        if (isMCoord(p[k].getX())) {
+          main = {rmCoord(p[k].getX()), rmCoord(p[k].getY())};
+          continue;
+        }
+        util::geo::I32Point q(main.getX() * M_COORD_GRANULARITY + p[k].getX(),
+                              main.getY() * M_COORD_GRANULARITY + p[k].getY());
+        if (c == 0)
+          box.setLowerLeft(q);
+        else
+          box.setUpperRight(q);
+        c++;
+      }
+
+      bool area = isMCoord(last.getX());
+      bool inner = area && rmCoord(last.getX()) == 1;
+      _lineBoxes[i] = packLineBox(box, area, inner);
+      _curRow++;
+    }
+  }
+
+  if (failed) throw std::runtime_error("Corrupted cache file");
+}
+
+// _____________________________________________________________________________
+std::string GeomCache::indexHashFromDisk(const std::string& fname) {
   std::ifstream f(fname, std::ios::binary);
   char tmp[100];
   f.read(tmp, 100);
@@ -935,31 +1103,29 @@ std::string GeomCache::indexHashFromDisk(const std::string &fname) {
 }
 
 // _____________________________________________________________________________
-std::string GeomCache::fillQueryFromDisk(const std::string &fname) {
+std::string GeomCache::fillQueryFromDisk(const std::string& fname) {
   std::ifstream f(fname, std::ios::binary);
   size_t fillQuerySize;
   std::string fillQuery;
 
   // skip hash
   f.ignore(100);
-  f.read(reinterpret_cast<char *>(&fillQuerySize), sizeof(size_t));
+  f.read(reinterpret_cast<char*>(&fillQuerySize), sizeof(size_t));
   if (!f) throw std::runtime_error("Corrupted cache file");
   fillQuery.resize(fillQuerySize);
-  f.read(reinterpret_cast<char *>(&fillQuery[0]), fillQuerySize);
+  f.read(reinterpret_cast<char*>(&fillQuery[0]), fillQuerySize);
   if (!f) throw std::runtime_error("Corrupted cache file");
 
   return fillQuery;
 }
 
 // _____________________________________________________________________________
-void GeomCache::fromDisk(const std::string &fname, size_t blockSize) {
+void GeomCache::fromDisk(const std::string& fname) {
   _loadStatusStage = _LoadStatusStages::FromFile;
 
-  // a block size of 0 means "single blokc"
-  if (blockSize == 0) blockSize = std::numeric_limits<size_t>::max();
-  _points.clear();
-  _linePoints.clear();
-  _lines.clear();
+  _points.close();
+  _qidToId.close();
+  closeLinePoints();
 
   std::ifstream f(fname, std::ios::binary);
 
@@ -972,10 +1138,10 @@ void GeomCache::fromDisk(const std::string &fname, size_t blockSize) {
   LOG(INFO) << " Disk cache (" << fname << ") hash is " << _indexHash;
   size_t fillQuerySize;
   std::string fillQuery;
-  f.read(reinterpret_cast<char *>(&fillQuerySize), sizeof(size_t));
+  f.read(reinterpret_cast<char*>(&fillQuerySize), sizeof(size_t));
   if (!f) throw std::runtime_error("Corrupted cache file");
   fillQuery.resize(fillQuerySize);
-  f.read(reinterpret_cast<char *>(&fillQuery[0]), fillQuerySize);
+  f.read(reinterpret_cast<char*>(&fillQuery[0]), fillQuerySize);
   if (!f) throw std::runtime_error("Corrupted cache file");
 
   LOG(INFO) << " Disk cache (" << fname << ") fill query is " << fillQuery;
@@ -993,150 +1159,111 @@ void GeomCache::fromDisk(const std::string &fname, size_t blockSize) {
 
   // points
   if (!f) throw std::runtime_error("Corrupted cache file");
-  f.read(reinterpret_cast<char *>(&numPoints), sizeof(size_t));
-
-  checkMem(sizeof(util::geo::FPoint) * numPoints, _maxMemory);
-  _points.resize(numPoints);
+  f.read(reinterpret_cast<char*>(&numPoints), sizeof(size_t));
+  if (!f) throw std::runtime_error("Corrupted cache file");
   posPoints = f.tellg();
   f.seekg(sizeof(util::geo::FPoint) * numPoints, f.cur);
   if (!f) throw std::runtime_error("Corrupted cache file");
 
   // linePoints
-  f.read(reinterpret_cast<char *>(&numLinePoints), sizeof(size_t));
+  f.read(reinterpret_cast<char*>(&numLinePoints), sizeof(size_t));
   if (!f) throw std::runtime_error("Corrupted cache file");
-  checkMem(sizeof(util::geo::Point<int16_t>) * numLinePoints, _maxMemory);
-  _linePoints.resize(numLinePoints);
   posLinePoints = f.tellg();
   f.seekg(sizeof(util::geo::Point<int16_t>) * numLinePoints, f.cur);
   if (!f) throw std::runtime_error("Corrupted cache file");
 
   // lines
-  f.read(reinterpret_cast<char *>(&numLines), sizeof(size_t));
+  f.read(reinterpret_cast<char*>(&numLines), sizeof(size_t));
   if (!f) throw std::runtime_error("Corrupted cache file");
-  checkMem(sizeof(size_t) * numLines, _maxMemory);
-  _lines.resize(numLines);
   posLines = f.tellg();
   f.seekg(sizeof(size_t) * numLines, f.cur);
   if (!f) throw std::runtime_error("Corrupted cache file");
 
   // qidToId
-  f.read(reinterpret_cast<char *>(&numQidToId), sizeof(size_t));
+  f.read(reinterpret_cast<char*>(&numQidToId), sizeof(size_t));
   if (!f) throw std::runtime_error("Corrupted cache file");
-  checkMem(sizeof(IdMapping) * numQidToId, _maxMemory);
-  _qidToId.resize(numQidToId);
   posQidToId = f.tellg();
   f.seekg(sizeof(IdMapping) * numQidToId, f.cur);
   if (!f) throw std::runtime_error("Corrupted cache file");
 
-  _totalSize = numPoints + numLinePoints + numLines + numQidToId;
+  _totalSize = numLines + numQidToId;
   _curRow = 0;
 
   f.close();
 
-  struct Block {
-    unsigned char *data;
-    size_t off;
-    size_t size;
-    size_t elemSize;
-  };
+  _points.open(fname, posPoints, numPoints);
+  _qidToId.open(fname, posQidToId, numQidToId);
+  _curRow += numQidToId;
 
-  Block sections[4];
-
-  sections[0].data = reinterpret_cast<unsigned char *>(_points.data());
-  sections[0].off = posPoints;
-  sections[0].size = numPoints;
-  sections[0].elemSize = sizeof(util::geo::FPoint);
-
-  sections[1].data = reinterpret_cast<unsigned char *>(_linePoints.data());
-  sections[1].off = posLinePoints;
-  sections[1].size = numLinePoints;
-  sections[1].elemSize = sizeof(util::geo::Point<int16_t>);
-
-  sections[2].data = reinterpret_cast<unsigned char *>(_lines.data());
-  sections[2].off = posLines;
-  sections[2].size = numLines;
-  sections[2].elemSize = sizeof(size_t);
-
-  sections[3].data = reinterpret_cast<unsigned char *>(_qidToId.data());
-  sections[3].off = posQidToId;
-  sections[3].size = numQidToId;
-  sections[3].elemSize = sizeof(IdMapping);
-
-  std::vector<Block> blocks;
-
-  // split the parsing into blocks of blockSize
-  for (const auto &sec : sections) {
-    for (size_t i = 0; i < sec.size; i += blockSize) {
-      size_t n = std::min(blockSize, sec.size - i);
-      blocks.push_back({sec.data + i * sec.elemSize,
-                        sec.off + static_cast<off_t>(i * sec.elemSize),
-                        n * sec.elemSize, sec.elemSize});
-    }
-  }
-
-  const int fd = open(fname.c_str(), O_RDONLY);
-  if (fd < 0) throw std::runtime_error("Could not open cache file " + fname);
-
-  std::atomic<bool> failed(false);
-
-#pragma omp parallel for schedule(dynamic)
-  for (size_t i = 0; i < blocks.size(); i++) {
-    if (failed) continue;  // unspin if we are in faiulre mode
-
-    auto block = blocks[i];
-
-    ssize_t n = util::preadAll(fd, block.data, block.size, block.off);
-    if (n != static_cast<ssize_t>(block.size)) {
-      failed = true;
-      continue;
-    }
-
-    // track how many elements we have already read for the status bar
-    _curRow += block.size / block.elemSize;
-  }
-
-  close(fd);
-
-  if (failed) throw std::runtime_error("Corrupted cache file");
+  openLinePoints(fname, posLinePoints, numLinePoints, posLines, numLines);
 }
 
 // _____________________________________________________________________________
-void GeomCache::serializeToDisk(const std::string &fname) const {
+GeomCache::DiskOffsets GeomCache::serializeToDisk(
+    const std::string& fname) const {
+  const std::string tmpFname = fname + ".tmp";
   std::ofstream f;
-  f.open(fname, std::ios::binary);
+  f.open(tmpFname, std::ios::binary);
+  if (!f) throw std::runtime_error("Could not open " + tmpFname);
 
-  std::string h = _indexHash.substr(0, 99);
-  h.insert(h.end(), 99 - h.size(), ' ');
+  DiskOffsets offs;
 
-  // null byte is 100
-  assert(h.size() == 99);
-  f.write(h.c_str(), 100);
+  // remove the temporary file on any exception
+  try {
+    std::string h = _indexHash.substr(0, 99);
+    h.insert(h.end(), 99 - h.size(), ' ');
 
-  // fill query
-  size_t fillQuerySize = _config.fillQuery.size();
-  f.write(reinterpret_cast<const char *>(&fillQuerySize), sizeof(size_t));
-  f.write(_config.fillQuery.c_str(), _config.fillQuery.size());
+    // null byte is 100
+    assert(h.size() == 99);
+    f.write(h.c_str(), 100);
 
-  size_t num = _points.size();
-  f.write(reinterpret_cast<const char *>(&num), sizeof(size_t));
-  f.write(reinterpret_cast<const char *>(&_points[0]),
-          sizeof(util::geo::FPoint) * num);
+    // fill query
+    size_t fillQuerySize = _config.fillQuery.size();
+    f.write(reinterpret_cast<const char*>(&fillQuerySize), sizeof(size_t));
+    f.write(_config.fillQuery.c_str(), _config.fillQuery.size());
 
-  num = _linePoints.size();
-  f.write(reinterpret_cast<const char *>(&num), sizeof(size_t));
-  f.write(reinterpret_cast<const char *>(&_linePoints[0]),
-          sizeof(util::geo::Point<int16_t>) * num);
+    // points
+    size_t num = _pointsFSize;
+    f.write(reinterpret_cast<const char*>(&num), sizeof(size_t));
+    offs.points = f.tellp();
+    copy(_pointsTmpFd, sizeof(util::geo::FPoint) * num, &f);
 
-  num = _lines.size();
-  f.write(reinterpret_cast<const char *>(&num), sizeof(size_t));
-  f.write(reinterpret_cast<const char *>(&_lines[0]), sizeof(size_t) * num);
+    // line points
+    num = _linePointsFSize;
+    f.write(reinterpret_cast<const char*>(&num), sizeof(size_t));
+    offs.linePoints = f.tellp();
+    copy(_linePointsTmpFd, sizeof(util::geo::Point<int16_t>) * num, &f);
 
-  num = _qidToId.size();
-  f.write(reinterpret_cast<const char *>(&num), sizeof(size_t));
-  f.write(reinterpret_cast<const char *>(&_qidToId[0]),
-          sizeof(IdMapping) * num);
+    // lines
+    num = _linesFSize;
+    f.write(reinterpret_cast<const char*>(&num), sizeof(size_t));
+    offs.lines = f.tellp();
+    copy(_linesTmpFd, sizeof(size_t) * num, &f);
 
-  f.close();
+    // qidToId
+    num = _qidToIdOutSize;
+    f.write(reinterpret_cast<const char*>(&num), sizeof(size_t));
+    offs.qidToId = f.tellp();
+    copy(_qidToIdOutFd, sizeof(IdMapping) * num, &f);
+
+    f.close();
+  } catch (...) {
+    unlink(tmpFname.c_str());
+    throw;
+  }
+
+  if (!f) {
+    unlink(tmpFname.c_str());
+    throw std::runtime_error("Could not write cache file " + tmpFname);
+  }
+
+  if (rename(tmpFname.c_str(), fname.c_str()) != 0) {
+    unlink(tmpFname.c_str());
+    throw std::runtime_error("Could not rename " + tmpFname + " to " + fname +
+                             ": " + strerror(errno));
+  }
+
+  return offs;
 }
 
 // _____________________________________________________________________________
@@ -1145,7 +1272,7 @@ void GeomCache::requestRasterMeta() {
 
   _rasterMeta = r.requestRasterMeta(getConfig().rasterMetaQuery, "");
 
-  for (const auto &rm : _rasterMeta) {
+  for (const auto& rm : _rasterMeta) {
     LOG(INFO) << "Configured raster " << rm.first << ": " << rm.second.first
               << "x" << rm.second.second;
   }
@@ -1176,7 +1303,7 @@ std::pair<double, double> GeomCache::getRasterMeta(size_t did) const {
 }
 
 // _____________________________________________________________________________
-std::string GeomCache::load(const std::string &cacheDir) {
+std::string GeomCache::load() {
   std::lock_guard<std::mutex> guard(_m);
 
   if (_ready) {
@@ -1199,10 +1326,16 @@ std::string GeomCache::load(const std::string &cacheDir) {
                     ? "in Z-order"
                     : "as latitude and longitude");
 
-  if (cacheDir.size()) {
+  if (access(_cacheDir.c_str(), W_OK) != 0) {
+    std::stringstream ss;
+    ss << "No write access to cache dir " << _cacheDir;
+    throw std::runtime_error(ss.str());
+  }
+
+  if (_persistOnDisk) {
     std::string backend = getConfig().backend;
     util::replaceAll(backend, "/", "#");
-    std::string cacheFile = cacheDir + "/" + backend;
+    std::string cacheFile = _cacheDir + "/" + backend;
 
     // why is this called a second time here, reuse!
     auto indexHash = requestIndexHash();
@@ -1216,24 +1349,42 @@ std::string GeomCache::load(const std::string &cacheDir) {
       fromDisk(cacheFile);
       LOG(INFO) << "done ...";
     } else {
-      if (access(cacheDir.c_str(), W_OK) != 0) {
-        std::stringstream ss;
-        ss << "No write access to cache dir " << cacheDir;
-        throw std::runtime_error(ss.str());
-      }
       _indexHash = requestIndexHash();
       LOG(INFO) << "Index hash is '" << _indexHash << "'";
       request();
       requestIds();
       LOG(INFO) << "Serializing to cache file " << cacheFile << "...";
-      serializeToDisk(cacheFile);
+      auto offs = serializeToDisk(cacheFile);
       LOG(INFO) << "done ...";
+
+      _points.open(cacheFile, offs.points, _pointsFSize);
+      _qidToId.open(cacheFile, offs.qidToId, _qidToIdOutSize);
+      openLinePoints(cacheFile, offs.linePoints, _linePointsFSize, offs.lines,
+                     _linesFSize);
+      closeQidToIdOut();
     }
   } else {
     _indexHash = requestIndexHash();
     LOG(INFO) << "Index hash is '" << _indexHash << "'";
     request();
     requestIds();
+
+    std::string tmpFile = util::getTmpFName(_cacheDir, "petrimaps-cache", "");
+
+    try {
+      LOG(INFO) << "Serializing to temporary cache file " << tmpFile << "...";
+      auto offs = serializeToDisk(tmpFile);
+      LOG(INFO) << "done ...";
+      _points.open(tmpFile, offs.points, _pointsFSize);
+      _qidToId.open(tmpFile, offs.qidToId, _qidToIdOutSize);
+      openLinePoints(tmpFile, offs.linePoints, _linePointsFSize, offs.lines,
+                     _linesFSize);
+    } catch (...) {
+      unlink(tmpFile.c_str());
+      throw;
+    }
+    unlink(tmpFile.c_str());
+    closeQidToIdOut();
   }
 
   // read raster meta data
