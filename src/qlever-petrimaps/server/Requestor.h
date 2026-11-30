@@ -181,7 +181,7 @@ class Requestor {
   }
 
   const util::geo::FPoint& getCPoint(size_t lid, OID_TYPE oid) const {
-    return _cache->getPoints()[_objects[_lidToObject[lid]][oid].first];
+    return _objectPoints[_lidToObject[lid]][oid];
   }
 
   const util::geo::FPoint& getDPoint(size_t lid, OID_TYPE oid) const {
@@ -333,6 +333,9 @@ class Requestor {
 
   // per distinct geometry column
   std::vector<std::vector<std::pair<GID_TYPE, ROW_TYPE>>> _objects;
+  std::vector<std::vector<util::geo::FPoint,
+                          util::no_init_allocator<util::geo::FPoint>>>
+      _objectPoints;
   std::vector<std::vector<std::pair<util::geo::FPoint, ROW_TYPE>>>
       _dynamicPoints;
   std::vector<std::vector<std::pair<OID_TYPE, std::pair<size_t, size_t>>>>

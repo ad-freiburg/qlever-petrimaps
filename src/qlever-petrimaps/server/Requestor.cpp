@@ -40,6 +40,7 @@ void Requestor::request(const std::string& remoteAddr) {
 
   _ready = false;
   _objects.clear();
+  _objectPoints.clear();
   _clusterObjects.clear();
 
   RequestReader reader(_cache->getConfig().backend, _maxMemory,
@@ -80,6 +81,7 @@ void Requestor::request(const std::string& remoteAddr) {
   LOG(INFO) << "[REQUESTOR] ... done";
 
   _objects.resize(_geomColumns.size());
+  _objectPoints.resize(_geomColumns.size());
   _dynamicPoints.resize(_geomColumns.size());
   _clusterObjects.resize(_geomColumns.size());
   _numObjects.resize(_geomColumns.size());
@@ -129,6 +131,11 @@ void Requestor::request(const std::string& remoteAddr) {
     LOG(INFO) << "[REQUESTOR] ... done, got " << _objects[gid].size()
               << " objects.";
 
+    LOG(INFO) << "[REQUESTOR] Reading points from cache...";
+    checkMem(sizeof(util::geo::FPoint) * _objects[gid].size(), _maxMemory);
+    _cache->readPoints(_objects[gid], &_objectPoints[gid]);
+    LOG(INFO) << "[REQUESTOR] ... done";
+
     LOG(INFO) << "[REQUESTOR] Retrieving points dynamically from query...";
 
     // dynamic points present in query
@@ -158,9 +165,8 @@ void Requestor::request(const std::string& remoteAddr) {
         auto geomId = _objects[gid][i].first;
 
         if (geomId < I_OFFSET) {
-          auto pId = geomId;
           pointBoxes[t] =
-              util::geo::extendBox(_cache->getPoints()[pId], pointBoxes[t]);
+              util::geo::extendBox(_objectPoints[gid][i], pointBoxes[t]);
         } else if (geomId < std::numeric_limits<ID_TYPE>::max()) {
           LINEID_TYPE lineId{geomId - I_OFFSET};
 
@@ -294,8 +300,7 @@ void Requestor::request(const std::string& remoteAddr) {
 
           if (clusterI > 0) {
             for (size_t m = 0; m <= clusterI; m++) {
-              const auto& p = _objects[gid][oid - m];
-              _pgrid[gsid].add(_cache->getPoints()[p.first],
+              _pgrid[gsid].add(_objectPoints[gid][oid - m],
                                getValFor(gid, vid, OID_TYPE{oid - m}),
                                OID_TYPE{j});
               if (buildClusters)
@@ -304,7 +309,7 @@ void Requestor::request(const std::string& remoteAddr) {
               j++;
             }
           } else {
-            _pgrid[gsid].add(_cache->getPoints()[geomId],
+            _pgrid[gsid].add(_objectPoints[gid][oid],
                              getValFor(gid, vid, OID_TYPE{oid}), OID_TYPE{oid});
           }
 
@@ -711,7 +716,7 @@ util::geo::MultiPoint<double> Requestor::geomPointGeoms(size_t lid,
                        _objects[gid][i].second == _objects[gid][oid].second;
        i++) {
     if (_objects[gid][i].first >= I_OFFSET) continue;
-    auto p = _cache->getPoints()[_objects[gid][i].first];
+    auto p = _objectPoints[gid][i];
     points.push_back({p.getX(), p.getY()});
   }
 
@@ -721,7 +726,7 @@ util::geo::MultiPoint<double> Requestor::geomPointGeoms(size_t lid,
          _objects[gid][i].second == _objects[gid][oid].second;
          i--) {
       if (_objects[gid][i].first >= I_OFFSET) continue;
-      auto p = _cache->getPoints()[_objects[gid][i].first];
+      auto p = _objectPoints[gid][i];
       points.push_back({p.getX(), p.getY()});
     }
   }

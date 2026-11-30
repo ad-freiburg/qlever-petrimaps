@@ -100,9 +100,20 @@ typedef std::vector<util::geo::Point<int16_t>,
 
 class GeomCache {
  public:
-  GeomCache() : _config(), _curRow(0), _maxMemory(-1) {}
-  explicit GeomCache(const GeomCacheConfig& config, size_t maxMemory)
-      : _config(config), _curRow(0), _maxMemory(maxMemory) {}
+  GeomCache()
+      : _config(),
+        _curRow(0),
+        _maxMemory(-1),
+        _cacheDir(util::getTmpDir()),
+        _persistOnDisk(false) {}
+
+  GeomCache(const GeomCacheConfig& config, size_t maxMemory,
+            const std::string& cacheDir, bool persistOnDisk)
+      : _config(config),
+        _curRow(0),
+        _maxMemory(maxMemory),
+        _cacheDir(cacheDir.empty() ? util::getTmpDir() : cacheDir),
+        _persistOnDisk(persistOnDisk) {}
 
   ~GeomCache() {
     closeQidToIdOut();
@@ -118,12 +129,8 @@ class GeomCache {
     _lineBoxes = std::move(o._lineBoxes);
     _lineFlags = std::move(o._lineFlags);
     closeLinePoints();
-    _linePointsFd = o._linePointsFd;
-    _linePointsOff = o._linePointsOff;
-    _numLinePoints = o._numLinePoints;
-    _linesOff = o._linesOff;
-    _numLines = o._numLines;
-    o._linePointsFd = -1;
+    _linePoints = std::move(o._linePoints);
+    _lines = std::move(o._lines);
     _points = std::move(o._points);
     _qidToId = std::move(o._qidToId);
     _dangling = o._dangling;
@@ -138,7 +145,7 @@ class GeomCache {
     return ready;
   }
 
-  std::string load(const std::string& cacheFile);
+  std::string load();
 
   void request();
   size_t requestSize();
@@ -160,25 +167,22 @@ class GeomCache {
   // coordinates, see `RequestReader::requestGeoPointFormat`.
   GeoPointFormat getGeoPointFormat() const { return _geoPointFormat; }
 
-  const std::vector<util::geo::FPoint,
-                    util::no_init_allocator<util::geo::FPoint>>&
-  getPoints() const {
-    return _points;
-  }
+  // read the points of the point objects in objs from disk into out, out[i]
+  // is the point of objs[i], entries of non-point objects are undefined
+  void readPoints(
+      const std::vector<std::pair<GID_TYPE, ROW_TYPE>>& objs,
+      std::vector<util::geo::FPoint,
+                  util::no_init_allocator<util::geo::FPoint>>* out) const;
 
   // read lineId points from disk into a buffer
   void readLinePoints(LINEID_TYPE lineId, LinePoints* buf) const;
 
-  util::geo::FBox getPointBBox(size_t id) const {
-    return util::geo::getBoundingBox(_points[id]);
-  }
   util::geo::DBox getLineBBox(LINEID_TYPE lineId) const {
     const auto& b = _lineBoxes[lineId];
-    return util::geo::DBox(
-        util::geo::DPoint(b.getLowerLeft().getX() / 10.0,
-                          b.getLowerLeft().getY() / 10.0),
-        util::geo::DPoint(b.getUpperRight().getX() / 10.0,
-                          b.getUpperRight().getY() / 10.0));
+    return util::geo::DBox(util::geo::DPoint(b.getLowerLeft().getX() / 10.0,
+                                             b.getLowerLeft().getY() / 10.0),
+                           util::geo::DPoint(b.getUpperRight().getX() / 10.0,
+                                             b.getUpperRight().getY() / 10.0));
   }
 
   bool isArea(LINEID_TYPE lineId) const {
@@ -190,6 +194,7 @@ class GeomCache {
   }
 
   struct DiskOffsets {
+    size_t points;
     size_t linePoints;
     size_t lines;
     size_t qidToId;
@@ -197,7 +202,7 @@ class GeomCache {
 
   DiskOffsets serializeToDisk(const std::string& fname) const;
 
-  void fromDisk(const std::string& fname, size_t blockSize = 1024 * 1024);
+  void fromDisk(const std::string& fname);
 
   bool setConfig(const GeomCacheConfig& cfg) {
     if (_config.fillQuery != cfg.fillQuery) {
@@ -227,6 +232,8 @@ class GeomCache {
   std::atomic<size_t> _curRow;
   size_t _curUniqueGeom;
   size_t _maxMemory;
+  std::string _cacheDir;
+  bool _persistOnDisk;
 
   enum _LoadStatusStages { Parse = 1, ParseIds, FromFile, Finished };
   _LoadStatusStages _loadStatusStage = Parse;
@@ -256,32 +263,23 @@ class GeomCache {
     return util::geo::projectToWebMerc<double>(p, sourceCRS);
   }
 
-  std::vector<util::geo::FPoint, util::no_init_allocator<util::geo::FPoint>>
-      _points;
-
   static const uint8_t LINE_IS_AREA = 1;
   static const uint8_t LINE_IS_INNER_AREA = 2;
   std::vector<util::geo::I32Box, util::no_init_allocator<util::geo::I32Box>>
       _lineBoxes;
   std::vector<uint8_t, util::no_init_allocator<uint8_t>> _lineFlags;
 
-  int _linePointsFd = -1;
-  size_t _linePointsOff = 0;
-  size_t _numLinePoints = 0;
-  size_t _linesOff = 0;
-  size_t _numLines = 0;
+  util::BlockReader<util::geo::Point<int16_t>> _linePoints{1024 * 1024};
+  util::BlockReader<size_t> _lines;
+  util::BlockReader<util::geo::FPoint> _points;
 
+  int _pointsTmpFd = -1;
   int _linePointsTmpFd = -1;
   int _linesTmpFd = -1;
 
   void openLinePoints(const std::string& fname, size_t linePointsOff,
                       size_t numLinePoints, size_t linesOff, size_t numLines);
   void closeLinePoints();
-  void readLineStarts(size_t first, size_t num, size_t* out) const;
-
-  static const size_t LINE_POINTS_WINDOW = 2 * 1024 * 1024;
-  void readLinePoints(size_t start, size_t num,
-                      util::geo::Point<int16_t>* out) const;
   void buildLineMetas();
 
   size_t _pointsFSize;
@@ -325,7 +323,7 @@ class GeomCache {
   void flushQidToIdOut();
   void closeQidToIdOut();
 
-  util::BlockReader<IdMapping> _qidToId;
+  util::IndexedBlockReader<IdMapping> _qidToId;
 
   std::string _dangling, _prev, _raw;
   ParseState _state;

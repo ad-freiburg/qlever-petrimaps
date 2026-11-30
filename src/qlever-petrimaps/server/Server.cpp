@@ -2341,7 +2341,8 @@ void Server::createCache(const GeomCacheConfig& cfg) const {
                   << cfg.fillQuery;
       }
     } else {
-      cache = std::shared_ptr<GeomCache>(new GeomCache(cfg, _maxMemory));
+      cache = std::shared_ptr<GeomCache>(
+          new GeomCache(cfg, _maxMemory, _cacheDir, !_cacheDir.empty()));
       _caches[cfg.backend] = cache;
     }
   }
@@ -2352,7 +2353,7 @@ std::string Server::loadCache(const GeomCacheConfig& cfg) const {
   std::shared_ptr<GeomCache> cache = _caches[cfg.backend];
 
   try {
-    return cache->load(_cacheDir);
+    return cache->load();
   } catch (...) {
     std::lock_guard<std::mutex> guard(_m);
 

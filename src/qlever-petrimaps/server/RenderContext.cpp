@@ -151,8 +151,7 @@ void RenderContext::drawLinePoint(size_t tid, int px, int py, double weight,
     }
   } else {
     if (px >= 0 && py >= 0 && px < _w && py < _h) {
-      if (weights[_w * py + px] == 0)
-        _linePoints[tid].push_back(_w * py + px);
+      if (weights[_w * py + px] == 0) _linePoints[tid].push_back(_w * py + px);
       weights[_w * py + px] += weight;
     }
   }
@@ -178,14 +177,12 @@ void RenderContext::drawPoint(size_t tid, int px, int py, double weight,
     }
   } else if (_style == OBJECTS) {
     if (px >= 0 && py >= 0 && px < _w && py < _h) {
-      if (weights[_w * py + px] == 0)
-        _points[tid].push_back(_w * py + px);
+      if (weights[_w * py + px] == 0) _points[tid].push_back(_w * py + px);
       weights[_w * py + px] = 1;
     }
   } else {
     if (px >= 0 && py >= 0 && px < _w && py < _h) {
-      if (weights[_w * py + px] == 0)
-        _points[tid].push_back(_w * py + px);
+      if (weights[_w * py + px] == 0) _points[tid].push_back(_w * py + px);
       weights[_w * py + px] += weight;
     }
   }
@@ -253,9 +250,9 @@ void RenderContext::drawLine(size_t tid, const util::geo::DLine& line,
 
 // _____________________________________________________________________________
 template <typename T>
-void RenderContext::drawDensePolyLine(
-    size_t tid, const std::vector<util::geo::Point<T>>& l, double step,
-    double mind, double val) {
+void RenderContext::drawDensePolyLine(size_t tid,
+                                      const std::vector<util::geo::Point<T>>& l,
+                                      double step, double mind, double val) {
   if (l.empty() || step <= 0) return;
 
   const util::geo::DBox tile({-1, -1}, {_w, _h});
