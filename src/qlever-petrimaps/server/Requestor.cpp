@@ -497,6 +497,11 @@ void Requestor::request(const std::string& remoteAddr) {
     if (ePtr2) std::rethrow_exception(ePtr2);
     if (ePtr3) std::rethrow_exception(ePtr3);
     if (ePtr4) std::rethrow_exception(ePtr4);
+
+    _pgrid[gsid].shrink();
+    _lgrid[gsid].shrink();
+    _agrid[gsid].shrink();
+    _lpgrid[gsid].shrink();
   }
 
   _ready = true;
