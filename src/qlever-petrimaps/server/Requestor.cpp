@@ -2,14 +2,15 @@
 // Chair of Algorithms and Data Structures.
 // Authors: Patrick Brosi <brosi@informatik.uni-freiburg.de>
 
+#include "qlever-petrimaps/server/Requestor.h"
+
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <iostream>
-#include <regex>
 #include <sstream>
 
 #include "qlever-petrimaps/Misc.h"
-#include "qlever-petrimaps/server/Requestor.h"
 #include "util/Misc.h"
 #include "util/geo/Geo.h"
 #include "util/geo/PolyLine.h"
@@ -555,12 +556,10 @@ void Requestor::requestRows(
 // _____________________________________________________________________________
 std::vector<std::string> Requestor::getColumns(const std::string& backend,
                                                std::string query) {
-  std::regex expr("select[^{]*(\\*|[\\?$][A-Z0-9_\\-+]*)+[^{]*\\s*\\{",
-                  std::regex_constants::icase);
-
-  query = std::regex_replace(query, expr, "SELECT * WHERE {$&",
-                             std::regex_constants::format_first_only) +
-          "}";
+  auto r = getMainQuery(query);
+  if (r.first != std::string::npos)
+    query = query.substr(0, r.first) + "SELECT * WHERE {" +
+            query.substr(r.first, r.second - r.first) + "}";
 
   query += " LIMIT 0";
 
@@ -572,14 +571,10 @@ std::vector<std::string> Requestor::getColumns(const std::string& backend,
 std::string Requestor::prepQuery(std::string query,
                                  std::vector<std::string> columns,
                                  std::string sortBy) const {
-  std::regex expr("select[^{]*(\\*|[\\?$][A-Z0-9_\\-+]*)+[^{]*\\s*\\{",
-                  std::regex_constants::icase);
-
-  query =
-      std::regex_replace(query, expr,
-                         "SELECT " + util::implode(columns, " ") + " WHERE {$&",
-                         std::regex_constants::format_first_only) +
-      "}";
+  auto r = getMainQuery(query);
+  if (r.first != std::string::npos)
+    query = query.substr(0, r.first) + "SELECT " + util::implode(columns, " ") +
+            " WHERE {" + query.substr(r.first, r.second - r.first) + "}";
 
   if (sortBy.size()) query += " INTERNAL SORT BY " + sortBy;
   query += " LIMIT 18446744073709551615";
@@ -589,13 +584,10 @@ std::string Requestor::prepQuery(std::string query,
 
 // _____________________________________________________________________________
 std::string Requestor::prepQueryRow(std::string query, uint64_t row) const {
-  // replace first select
-  std::regex expr("select[^{]*(\\*|[\\?$][A-Z0-9_\\-+]*)+[^{]*\\s*\\{",
-                  std::regex_constants::icase);
-
-  query = std::regex_replace(query, expr, "SELECT * {$&",
-                             std::regex_constants::format_first_only) +
-          "}";
+  auto r = getMainQuery(query);
+  if (r.first != std::string::npos)
+    query = query.substr(0, r.first) + "SELECT * {" +
+            query.substr(r.first, r.second - r.first) + "}";
   if (_sortColumn.size()) query += " INTERNAL SORT BY " + _sortColumn;
   query += " OFFSET " + std::to_string(row) + " LIMIT 1";
   return query;
