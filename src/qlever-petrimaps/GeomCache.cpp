@@ -47,15 +47,16 @@ using util::LogLevel::WARN;
 
 const size_t GeomCache::QID_TO_ID_OUT_BUF;
 const size_t GeomCache::QID_TO_ID_SORT_MEM;
-const uint32_t GeomCache::LINE_IS_AREA;
-const uint32_t GeomCache::LINE_IS_INNER_AREA;
-const uint32_t GeomCache::LINE_CELL_MASK;
-const int64_t GeomCache::LINE_CELL_SIZE;
-const int64_t GeomCache::LINE_GRID_ORIGIN;
-const int64_t GeomCache::LINE_GRID_CELLS;
-const int64_t GeomCache::LINE_BOX_COARSE_BITS;
-const uint16_t GeomCache::LINE_BOX_COARSE;
-const uint16_t GeomCache::LINE_BOX_SIZE_MASK;
+const int64_t GeomCache::LINE_BOX_ORIGIN;
+const uint64_t GeomCache::LINE_BOX_COORD_BITS;
+const uint64_t GeomCache::LINE_BOX_EXP_BITS;
+const uint64_t GeomCache::LINE_BOX_COORD_MASK;
+const uint64_t GeomCache::LINE_BOX_EXP_MASK;
+const uint64_t GeomCache::LINE_BOX_Y_SHIFT;
+const uint64_t GeomCache::LINE_BOX_W_SHIFT;
+const uint64_t GeomCache::LINE_BOX_H_SHIFT;
+const uint64_t GeomCache::LINE_IS_AREA;
+const uint64_t GeomCache::LINE_IS_INNER_AREA;
 
 // _____________________________________________________________________________
 GeomCache::LineBox GeomCache::packLineBox(const util::geo::I32Box& box,
@@ -67,40 +68,28 @@ GeomCache::LineBox GeomCache::packLineBox(const util::geo::I32Box& box,
   int64_t urX = std::ceil(box.getUpperRight().getX() / 10.0);
   int64_t urY = std::ceil(box.getUpperRight().getY() / 10.0);
 
-  int64_t gridMax =
-      LINE_GRID_ORIGIN + LINE_GRID_CELLS * LINE_CELL_SIZE - 1;
-  if (llX < LINE_GRID_ORIGIN) llX = LINE_GRID_ORIGIN;
-  if (llY < LINE_GRID_ORIGIN) llY = LINE_GRID_ORIGIN;
-  if (llX > gridMax) llX = gridMax;
-  if (llY > gridMax) llY = gridMax;
+  int64_t coordMax = LINE_BOX_ORIGIN + int64_t(LINE_BOX_COORD_MASK);
+  if (llX < LINE_BOX_ORIGIN) llX = LINE_BOX_ORIGIN;
+  if (llY < LINE_BOX_ORIGIN) llY = LINE_BOX_ORIGIN;
+  if (llX > coordMax) llX = coordMax;
+  if (llY > coordMax) llY = coordMax;
 
-  int64_t offX = llX - LINE_GRID_ORIGIN;
-  int64_t offY = llY - LINE_GRID_ORIGIN;
-  int64_t cellX = offX / LINE_CELL_SIZE;
-  int64_t cellY = offY / LINE_CELL_SIZE;
+  uint64_t offX = llX - LINE_BOX_ORIGIN;
+  uint64_t offY = llY - LINE_BOX_ORIGIN;
 
-  LineBox ret;
-  ret.cell = static_cast<uint32_t>(cellY * LINE_GRID_CELLS + cellX) |
-             (isArea ? LINE_IS_AREA : 0) | (isInner ? LINE_IS_INNER_AREA : 0);
-  ret.llX = static_cast<uint16_t>(offX % LINE_CELL_SIZE);
-  ret.llY = static_cast<uint16_t>(offY % LINE_CELL_SIZE);
-  ret.w = packLineBoxSize(urX - llX);
-  ret.h = packLineBoxSize(urY - llY);
+  LineBox ret = offX | (offY << LINE_BOX_Y_SHIFT) |
+                (packLineBoxSize(urX - llX) << LINE_BOX_W_SHIFT) |
+                (packLineBoxSize(urY - llY) << LINE_BOX_H_SHIFT);
+  if (isArea) ret |= LINE_IS_AREA;
+  if (isInner) ret |= LINE_IS_INNER_AREA;
   return ret;
 }
 
 // _____________________________________________________________________________
-uint16_t GeomCache::packLineBoxSize(int64_t size) {
-  if (size < 0) size = 0;
-
-  // we can store the size directly in web merc units
-  if (size <= LINE_BOX_SIZE_MASK) return static_cast<uint16_t>(size);
-
-  // round up in coarse mode
-  int64_t unit = int64_t(1) << LINE_BOX_COARSE_BITS; // 2^LINE_BOX_COARSE_BITS
-  int64_t n = (size + unit - 1) / unit;
-  if (n > LINE_BOX_SIZE_MASK) n = LINE_BOX_SIZE_MASK;
-  return static_cast<uint16_t>(LINE_BOX_COARSE | n);
+uint64_t GeomCache::packLineBoxSize(int64_t size) {
+  uint64_t exp = 0;
+  while (exp < LINE_BOX_EXP_MASK && (int64_t(1) << exp) < size) exp++;
+  return exp;
 }
 
 // _____________________________________________________________________________

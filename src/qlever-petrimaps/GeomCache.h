@@ -178,26 +178,23 @@ class GeomCache {
 
   // the bounding box of a line, NOT exact, may be rounded outward b/o prec loss
   util::geo::DBox getLineBBox(LINEID_TYPE lineId) const {
-    const auto& b = _lineBoxes[lineId];
-    uint32_t cell = b.cell & LINE_CELL_MASK;
-    double x = LINE_GRID_ORIGIN +
-               static_cast<double>(cell % LINE_GRID_CELLS) * LINE_CELL_SIZE +
-               b.llX;
-    double y = LINE_GRID_ORIGIN +
-               static_cast<double>(cell / LINE_GRID_CELLS) * LINE_CELL_SIZE +
-               b.llY;
-    return util::geo::DBox(
-        util::geo::DPoint(x, y),
-        util::geo::DPoint(x + unpackLineBoxSize(b.w),
-                          y + unpackLineBoxSize(b.h)));
+    LineBox b = _lineBoxes[lineId];
+    uint64_t offX = b & LINE_BOX_COORD_MASK;
+    uint64_t offY = (b >> LINE_BOX_Y_SHIFT) & LINE_BOX_COORD_MASK;
+    double x = LINE_BOX_ORIGIN + static_cast<double>(offX);
+    double y = LINE_BOX_ORIGIN + static_cast<double>(offY);
+    double w = unpackLineBoxSize((b >> LINE_BOX_W_SHIFT) & LINE_BOX_EXP_MASK);
+    double h = unpackLineBoxSize((b >> LINE_BOX_H_SHIFT) & LINE_BOX_EXP_MASK);
+    return util::geo::DBox(util::geo::DPoint(x, y),
+                           util::geo::DPoint(x + w, y + h));
   }
 
   bool isArea(LINEID_TYPE lineId) const {
-    return _lineBoxes[lineId].cell & LINE_IS_AREA;
+    return _lineBoxes[lineId] & LINE_IS_AREA;
   }
 
   bool isInnerArea(LINEID_TYPE lineId) const {
-    return _lineBoxes[lineId].cell & LINE_IS_INNER_AREA;
+    return _lineBoxes[lineId] & LINE_IS_INNER_AREA;
   }
 
   struct DiskOffsets {
@@ -266,36 +263,34 @@ class GeomCache {
   void flushQidToIdOut();
   void closeQidToIdOut();
 
-  struct LineBox {
-    uint32_t cell;  // grid cell in the lower bits, line flags in the upper bits
-    uint16_t llX, llY;  // offset to the ll corner of the cell
-    uint16_t w, h;  // offset to the ll corner of the box
-  };
+  // 26 bits of ll x
+  // 26 bits of ll y
+  // 5 bit e so that 2^e is the box width
+  // 5 bit e so that 2^e is the box heigh
+  // 2 bit line flags
+  typedef uint64_t LineBox;
 
-  static const uint32_t LINE_IS_AREA = 1 << 24;
-  static const uint32_t LINE_IS_INNER_AREA = 1 << 25;
-  static const uint32_t LINE_CELL_MASK = (1 << 24) - 1;
+  static const int64_t LINE_BOX_ORIGIN = -20037509;
 
-  static const int64_t LINE_CELL_SIZE = 1 << 15;
-  static const int64_t LINE_GRID_ORIGIN = -20037509;
-  static const int64_t LINE_GRID_CELLS = 1223;
-  static const int64_t LINE_BOX_COARSE_BITS = 11;
+  static const uint64_t LINE_BOX_COORD_BITS = 26;
+  static const uint64_t LINE_BOX_EXP_BITS = 5;
+  static const uint64_t LINE_BOX_COORD_MASK =
+      (uint64_t(1) << LINE_BOX_COORD_BITS) - 1;
+  static const uint64_t LINE_BOX_EXP_MASK =
+      (uint64_t(1) << LINE_BOX_EXP_BITS) - 1;
 
-  // highest bit of a box width/height marks the coarse unit, the rest is the
-  // size
-  static const uint16_t LINE_BOX_COARSE = 1 << 15;
-  static const uint16_t LINE_BOX_SIZE_MASK = LINE_BOX_COARSE - 1;
+  static const uint64_t LINE_BOX_Y_SHIFT = LINE_BOX_COORD_BITS;
+  static const uint64_t LINE_BOX_W_SHIFT = 2 * LINE_BOX_COORD_BITS;
+  static const uint64_t LINE_BOX_H_SHIFT = LINE_BOX_W_SHIFT + LINE_BOX_EXP_BITS;
+
+  static const uint64_t LINE_IS_AREA = uint64_t(1) << 62;
+  static const uint64_t LINE_IS_INNER_AREA = uint64_t(1) << 63;
 
   static LineBox packLineBox(const util::geo::I32Box& box, bool isArea,
                              bool isInner);
-  static uint16_t packLineBoxSize(int64_t size);
-  static double unpackLineBoxSize(uint16_t size) {
-    // directly return, non-coarse
-    if (!(size & LINE_BOX_COARSE)) return size;
-
-    // coarse
-    int64_t units = size & LINE_BOX_SIZE_MASK;
-    return static_cast<double>(units << LINE_BOX_COARSE_BITS);
+  static uint64_t packLineBoxSize(int64_t size);
+  static double unpackLineBoxSize(uint64_t exp) {
+    return static_cast<double>(uint64_t(1) << exp);
   }
 
   static const size_t QID_TO_ID_OUT_BUF = 64 * 1024;
