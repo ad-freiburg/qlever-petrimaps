@@ -408,7 +408,7 @@ struct RequestReader {
   size_t _curIdCol = 0;
   ID _curId;
   std::vector<std::vector<IdMapping>> _ids;
-  std::vector<std::vector<double>> _vals;
+  std::vector<std::vector<float>> _vals;
   std::vector<std::vector<size_t>> _rasterMetas;
   size_t _maxMemory;
 

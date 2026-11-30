@@ -343,7 +343,7 @@ class Requestor {
   std::vector<size_t> _numObjects;
 
   // per vid
-  std::vector<std::vector<double>> _vals;
+  std::vector<std::vector<float>> _vals;
   std::vector<double> _valsMax;
   std::vector<double> _valsMin;
 

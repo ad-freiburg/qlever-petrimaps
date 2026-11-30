@@ -297,13 +297,13 @@ void RequestReader::parseIds(const char* c, size_t size) {
           uint64_t rawBits = (_curId.val << 4);
           double val = 0;
           std::memcpy(&val, &rawBits, sizeof(val));
-          _vals[_curIdCol - _geomFields].push_back(val);
+          _vals[_curIdCol - _geomFields].push_back(static_cast<float>(val));
         } else if (type == 2) {
           // 2 = int in qlever
           uint64_t rawBits = (_curId.val << 4) >> 4;
           int64_t val = 0;
           std::memcpy(&val, &rawBits, sizeof(val));
-          _vals[_curIdCol - _geomFields].push_back(val);
+          _vals[_curIdCol - _geomFields].push_back(static_cast<float>(val));
         } else {
           _vals[_curIdCol - _geomFields].push_back(0);
         }
