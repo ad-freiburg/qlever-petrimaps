@@ -127,7 +127,6 @@ class GeomCache {
   GeomCache& operator=(GeomCache&& o) {
     _config = o._config;
     _lineBoxes = std::move(o._lineBoxes);
-    _lineFlags = std::move(o._lineFlags);
     closeLinePoints();
     _linePoints = std::move(o._linePoints);
     _lines = std::move(o._lines);
@@ -177,20 +176,28 @@ class GeomCache {
   // read lineId points from disk into a buffer
   void readLinePoints(LINEID_TYPE lineId, LinePoints* buf) const;
 
+  // the bounding box of a line, NOT exact, may be rounded outward b/o prec loss
   util::geo::DBox getLineBBox(LINEID_TYPE lineId) const {
     const auto& b = _lineBoxes[lineId];
-    return util::geo::DBox(util::geo::DPoint(b.getLowerLeft().getX() / 10.0,
-                                             b.getLowerLeft().getY() / 10.0),
-                           util::geo::DPoint(b.getUpperRight().getX() / 10.0,
-                                             b.getUpperRight().getY() / 10.0));
+    uint32_t cell = b.cell & LINE_CELL_MASK;
+    double x = LINE_GRID_ORIGIN +
+               static_cast<double>(cell % LINE_GRID_CELLS) * LINE_CELL_SIZE +
+               b.llX;
+    double y = LINE_GRID_ORIGIN +
+               static_cast<double>(cell / LINE_GRID_CELLS) * LINE_CELL_SIZE +
+               b.llY;
+    return util::geo::DBox(
+        util::geo::DPoint(x, y),
+        util::geo::DPoint(x + unpackLineBoxSize(b.w),
+                          y + unpackLineBoxSize(b.h)));
   }
 
   bool isArea(LINEID_TYPE lineId) const {
-    return _lineFlags[lineId] & LINE_IS_AREA;
+    return _lineBoxes[lineId].cell & LINE_IS_AREA;
   }
 
   bool isInnerArea(LINEID_TYPE lineId) const {
-    return _lineFlags[lineId] & LINE_IS_INNER_AREA;
+    return _lineBoxes[lineId].cell & LINE_IS_INNER_AREA;
   }
 
   struct DiskOffsets {
@@ -259,8 +266,37 @@ class GeomCache {
   void flushQidToIdOut();
   void closeQidToIdOut();
 
-  static const uint8_t LINE_IS_AREA = 1;
-  static const uint8_t LINE_IS_INNER_AREA = 2;
+  struct LineBox {
+    uint32_t cell;  // grid cell in the lower bits, line flags in the upper bits
+    uint16_t llX, llY;  // offset to the ll corner of the cell
+    uint16_t w, h;  // offset to the ll corner of the box
+  };
+
+  static const uint32_t LINE_IS_AREA = 1 << 24;
+  static const uint32_t LINE_IS_INNER_AREA = 1 << 25;
+  static const uint32_t LINE_CELL_MASK = (1 << 24) - 1;
+
+  static const int64_t LINE_CELL_SIZE = 1 << 15;
+  static const int64_t LINE_GRID_ORIGIN = -20037509;
+  static const int64_t LINE_GRID_CELLS = 1223;
+  static const int64_t LINE_BOX_COARSE_BITS = 11;
+
+  // highest bit of a box width/height marks the coarse unit, the rest is the
+  // size
+  static const uint16_t LINE_BOX_COARSE = 1 << 15;
+  static const uint16_t LINE_BOX_SIZE_MASK = LINE_BOX_COARSE - 1;
+
+  static LineBox packLineBox(const util::geo::I32Box& box, bool isArea,
+                             bool isInner);
+  static uint16_t packLineBoxSize(int64_t size);
+  static double unpackLineBoxSize(uint16_t size) {
+    // directly return, non-coarse
+    if (!(size & LINE_BOX_COARSE)) return size;
+
+    // coarse
+    int64_t units = size & LINE_BOX_SIZE_MASK;
+    return static_cast<double>(units << LINE_BOX_COARSE_BITS);
+  }
 
   static const size_t QID_TO_ID_OUT_BUF = 64 * 1024;
   static const size_t QID_TO_ID_SORT_MEM = 512 * 1024 * 1024;
@@ -293,9 +329,7 @@ class GeomCache {
   util::IndexedBlockReader<IdMapping> _qidToId;
 
   // line meta data (IN MEMORY)
-  std::vector<util::geo::I32Box, util::no_init_allocator<util::geo::I32Box>>
-      _lineBoxes;
-  std::vector<uint8_t, util::no_init_allocator<uint8_t>> _lineFlags;
+  std::vector<LineBox, util::no_init_allocator<LineBox>> _lineBoxes;
 
   // tmp files for building
   int _pointsTmpFd = -1;
