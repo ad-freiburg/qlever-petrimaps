@@ -293,14 +293,14 @@ void Requestor::request(const std::string& remoteAddr) {
           }
 
           if (clusterI > 0) {
-            for (size_t m = 0; m < clusterI; m++) {
+            for (size_t m = 0; m <= clusterI; m++) {
               const auto& p = _objects[gid][oid - m];
               _pgrid[gsid].add(_cache->getPoints()[p.first],
                                getValFor(gid, vid, OID_TYPE{oid - m}),
                                OID_TYPE{j});
               if (buildClusters)
                 _clusterObjects[gid].push_back(
-                    {OID_TYPE{oid - m}, {m, clusterI}});
+                    {OID_TYPE{oid - m}, {m, clusterI + 1}});
               j++;
             }
           } else {
@@ -332,7 +332,7 @@ void Requestor::request(const std::string& remoteAddr) {
           }
 
           if (clusterI > 0) {
-            for (size_t m = 0; m < clusterI; m++) {
+            for (size_t m = 0; m <= clusterI; m++) {
               const auto& p = _dynamicPoints[gid][i - m];
               auto geom = p.first;
               _pgrid[gsid].add(
@@ -341,7 +341,7 @@ void Requestor::request(const std::string& remoteAddr) {
                   OID_TYPE{j});
               if (buildClusters)
                 _clusterObjects[gid].push_back(
-                    {OID_TYPE{i - m + _objects[gid].size()}, {m, clusterI}});
+                    {OID_TYPE{i - m + _objects[gid].size()}, {m, clusterI + 1}});
               j++;
             }
           } else {
