@@ -1,0 +1,6 @@
+relation_id	record_kind	tag_key	tag_value	member_type	member_ref	member_role	member_sequence
+900	tag	type	restriction				
+900	tag	restriction	no_left_turn				
+900	member			way	100	from	0
+900	member			node	200	via	1
+900	member			way	300	to	2

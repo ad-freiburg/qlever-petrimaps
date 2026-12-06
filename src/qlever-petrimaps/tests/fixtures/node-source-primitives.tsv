@@ -1,0 +1,5 @@
+node_id	record_kind	tag_key	tag_value	lon	lat
+41	coordinate			7.100000	47.100000
+41	tag	name	North gate		
+42	coordinate			7.200000	47.200000
+42	tag	amenity	bench		

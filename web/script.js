@@ -10,7 +10,43 @@ let currentTileConfig = null;
 
 let urlParams = window.postParams;
 let qleverBackend = urlParams["backend"];
-let query = urlParams["query"];
+
+let requestConfig = {};
+if (urlParams["cfg"]) {
+    requestConfig = JSON.parse(urlParams["cfg"]);
+}
+
+let query = urlParams["query"] || requestConfig["query"];
+let fixedSourceTsvExportQuery =
+    requestConfig["fixedSourceTsvExportQuery"] || "";
+let sourcePrimitivesExportQuery =
+    requestConfig["sourcePrimitivesExportQuery"] || "";
+let sourcePrimitivesResolutionLimits =
+    requestConfig["sourcePrimitivesResolutionLimits"] || null;
+let sourcePrimitivesSourceDataset =
+    requestConfig["sourcePrimitivesSourceDataset"] || "osm";
+
+let relationGraphExportQuery =
+    requestConfig["relationGraphExportQuery"] || "";
+let relationGraphResolutionLimits =
+    requestConfig["relationGraphResolutionLimits"] || null;
+let relationGraphSourceDataset =
+    requestConfig["relationGraphSourceDataset"] || "osm";
+
+let preserveExportQuery =
+    sourcePrimitivesExportQuery || relationGraphExportQuery;
+
+let preserveResolutionLimits = sourcePrimitivesExportQuery
+    ? sourcePrimitivesResolutionLimits
+    : relationGraphResolutionLimits;
+
+let preserveSourceDataset = sourcePrimitivesExportQuery
+    ? sourcePrimitivesSourceDataset
+    : relationGraphSourceDataset;
+
+let preserveInputFormat = sourcePrimitivesExportQuery
+    ? "source-primitives"
+    : "relation-graph";
 let mode = urlParams["mode"];
 
 const heatmapStyles = ["spectralexp", "spectral", "RdYlGn", "RdYlGnexp", "RdYlBu","RdYlBuexp", "w2b", "b2w", "RdGy","RdGyexp","YlOrRd","YlOrRdexp","Blues","Bluesexp","Greens","Greensexp","Greys","Greysexp","Oranges","Orangesexp","Reds", "Redsexp"];
@@ -469,6 +505,179 @@ document.getElementById("ex-geojson").onclick = function() {
     a.setAttribute("download", "export.json");
     a.click();
 }
+
+function updateOsmDownloadButtonState() {
+    const selectedMode = document.querySelector(
+        'input[name="osm-export-mode"]:checked'
+    ).value;
+
+    document.getElementById("osm-download-pbf").disabled =
+        selectedMode === "geometry";
+}
+
+function showOsmDialog() {
+    document.getElementById("tile-modal").style.display = "none";
+    const geometryMode = document.getElementById("osm-geometry-mode");
+    const preserveMode = document.getElementById("osm-preserve-mode");
+    const geometryCard = document.getElementById("osm-geometry-card");
+    const preserveCard = document.getElementById("osm-preserve-card");
+
+    const fixedMode = document.getElementById("osm-fixed-mode");
+    const fixedCard = document.getElementById("osm-fixed-card");
+
+    const fixedAvailable =
+        Boolean(qleverBackend && fixedSourceTsvExportQuery);
+
+    fixedMode.disabled = !fixedAvailable;
+    fixedCard.classList.toggle("is-disabled", !fixedAvailable);
+
+    const geometryAvailable = Boolean(qleverBackend && query);
+    const preserveAvailable =
+        Boolean(qleverBackend && preserveExportQuery);
+
+    geometryMode.disabled = !geometryAvailable;
+    preserveMode.disabled = !preserveAvailable;
+
+    geometryCard.classList.toggle("is-disabled", !geometryAvailable);
+    preserveCard.classList.toggle("is-disabled", !preserveAvailable);
+
+    document.getElementById("osm-preserve-unavailable").hidden =
+        preserveAvailable;
+
+    if (geometryAvailable) {
+        geometryMode.checked = true;
+    } else if (preserveAvailable) {
+        preserveMode.checked = true;
+    } else if (fixedAvailable) {
+        fixedMode.checked = true;
+    } else {
+        alert("OSM export requires a QLever backend and an export query.");
+        return;
+    }
+
+    updateOsmDownloadButtonState();
+    document.getElementById("osm-modal").style.display = "flex";
+}
+
+function hideOsmDialog() {
+    document.getElementById("osm-modal").style.display = "none";
+}
+
+function selectedOsmExportConfig(fixedOutputFormat) {
+    const selectedMode = document.querySelector(
+        'input[name="osm-export-mode"]:checked'
+    ).value;
+
+    if (selectedMode === "geometry") {
+        return {
+            input_format: "geometry-tsv",
+            query: query
+        };
+    }
+
+    if (selectedMode === "fixed") {
+        return {
+            input_format: "fixed-source-tsv",
+            output_format: fixedOutputFormat,
+            query: fixedSourceTsvExportQuery
+        };
+    }
+
+    const config = {
+        input_format: preserveInputFormat,
+        query: preserveExportQuery,
+        source_dataset: preserveSourceDataset,
+        output_format: fixedOutputFormat
+    };
+
+    if (preserveResolutionLimits) {
+        config.resolution_limits = preserveResolutionLimits;
+    }
+
+    return config;
+}
+
+async function downloadOsmExport(config, fileName, clickedButton) {
+    const xmlButton = document.getElementById("osm-download-xml");
+    const pbfButton = document.getElementById("osm-download-pbf");
+    const cancelButton = document.getElementById("osm-cancel");
+
+    xmlButton.disabled = true;
+    pbfButton.disabled = true;
+    cancelButton.disabled = true;
+    clickedButton.textContent = "Exporting OSM...";
+
+    try {
+        const form = new URLSearchParams({
+            backend: qleverBackend,
+            cfg: JSON.stringify(config)
+        });
+
+        const response = await fetch("osm-export", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/x-www-form-urlencoded"
+            },
+            body: form.toString()
+        });
+
+        if (!response.ok) {
+            throw new Error(await response.text());
+        }
+
+        const blob = await response.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+
+        link.href = url;
+        link.download = fileName;
+        link.click();
+
+        URL.revokeObjectURL(url);
+        hideOsmDialog();
+    } catch (error) {
+        alert("OSM export failed: " + error.message);
+    } finally {
+        xmlButton.disabled = false;
+        cancelButton.disabled = false;
+        xmlButton.textContent = "Download .osm";
+        pbfButton.textContent = "Download .osm.pbf";
+        updateOsmDownloadButtonState();
+    }
+}
+
+document.getElementById("ex-osm").onclick = function() {
+    showOsmDialog();
+};
+
+document.getElementById("osm-cancel").onclick = function() {
+    hideOsmDialog();
+};
+
+document.getElementById("osm-download-xml").onclick = function() {
+    downloadOsmExport(
+        selectedOsmExportConfig("xml"),
+        "export.osm",
+        this
+    );
+};
+
+document.getElementById("osm-download-pbf").onclick = function() {
+    downloadOsmExport(
+        selectedOsmExportConfig("pbf"),
+        "export.osm.pbf",
+        this
+    );
+};
+
+document.getElementById("osm-geometry-mode").onchange =
+    updateOsmDownloadButtonState;
+
+document.getElementById("osm-preserve-mode").onchange =
+    updateOsmDownloadButtonState;
+
+document.getElementById("osm-fixed-mode").onchange =
+    updateOsmDownloadButtonState;
 
 document.getElementById("ex-tsv").onclick = function() {
     let a = document.createElement("a");

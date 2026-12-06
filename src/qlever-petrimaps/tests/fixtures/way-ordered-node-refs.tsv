@@ -1,0 +1,6 @@
+way_id	record_kind	tag_key	tag_value	node_ref	node_sequence
+99	tag	highway	service		
+99	tag	name	Example way		
+99	node			42	1
+99	node			41	0
+99	node			42	2

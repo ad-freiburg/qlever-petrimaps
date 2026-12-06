@@ -1,0 +1,7 @@
+relation_id	record_kind	tag_key	tag_value	member_type	member_ref	member_role	member_sequence
+123	tag	type	multipolygon				
+123	tag	building	yes				
+123	member			way	456	outer	1
+123	member			way	789	inner	0
+123	member			node	10	label	2
+123	member			relation	800		3
