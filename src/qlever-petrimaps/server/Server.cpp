@@ -2033,6 +2033,7 @@ util::http::Answer Server::handleQueryReq(const Params& pars,
       sessionId = _queryCache[queryId];
       reqor = _rs[sessionId];
     } else {
+
       reqor = std::shared_ptr<Requestor>(
           new Requestor(_caches[backendCfg.backend], rcfg, _maxMemory));
 
@@ -2287,10 +2288,10 @@ util::http::Answer Server::handleLoadStatusReq(const Params& pars,
   // 3) Rendering result
   // 1) + 2) by GeomCache, 3) by Server
   // => Merge load status
-  // 1) + 2) = 95%, 3) = 5%
+  // 1) + 2) = 98%, 3) = 2%
 
-  double geomCachePercent = 0.95;
-  double serverPercent = 0.05;
+  double geomCachePercent = 0.98;
+  double serverPercent = 0.02;
   double geomCacheLoadStatusPercent = cache->getLoadStatusPercent(true);
   double serverLoadStatusPercent = getLoadStatusPercent();
   double totalPercent = geomCachePercent * geomCacheLoadStatusPercent +

@@ -264,8 +264,10 @@ double GeomCache::getLoadStatusPercent(bool total) {
     return 0.0;
   }
 
+  size_t cur = getCurrentProgress();
+
   if (!total) {
-    double percent = _curRow / static_cast<double>(_totalSize) * 100.0;
+    double percent = cur / static_cast<double>(_totalSize) * 100.0;
     return std::min(100.0, percent);
   }
 
@@ -274,17 +276,17 @@ double GeomCache::getLoadStatusPercent(bool total) {
   double totalPercent = 0.0;
   switch (_loadStatusStage) {
     case _LoadStatusStages::Parse:
-      totalPercent = _curRow / static_cast<double>(_totalSize) * parsePercent;
+      totalPercent = cur / static_cast<double>(_totalSize) * parsePercent;
       break;
 
     case _LoadStatusStages::ParseIds:
       totalPercent = parsePercent;
       totalPercent +=
-          _curRow / static_cast<double>(_totalSize) * parseIdsPercent;
+          cur / static_cast<double>(_totalSize) * parseIdsPercent;
       break;
 
     case _LoadStatusStages::FromFile:
-      totalPercent = _curRow / static_cast<double>(_totalSize) * 100.0;
+      totalPercent = cur / static_cast<double>(_totalSize) * 100.0;
       break;
 
     case _LoadStatusStages::Finished:
@@ -302,7 +304,11 @@ int GeomCache::getLoadStatusStage() { return _loadStatusStage; }
 size_t GeomCache::getTotalProgress() { return _totalSize; }
 
 // _____________________________________________________________________________
-size_t GeomCache::getCurrentProgress() { return _curRow; }
+size_t GeomCache::getCurrentProgress() {
+  if (_loadStatusStage == _LoadStatusStages::FromFile)
+    return _curRow + _qidToId.openProgress();
+  return _curRow;
+}
 
 // _____________________________________________________________________________
 void GeomCache::parseIds(const char* c, size_t size) {
@@ -1155,7 +1161,8 @@ void GeomCache::fromDisk(const std::string& fname) {
   std::streampos posLines;
   std::streampos posQidToId;
 
-  // determines the sizes of the four blocks
+  // determine the sizes of the four blocks, they are written
+  // at the beginning of each block
 
   // points
   if (!f) throw std::runtime_error("Corrupted cache file");
@@ -1191,10 +1198,13 @@ void GeomCache::fromDisk(const std::string& fname) {
 
   f.close();
 
+  // this just opens the file
   _points.open(fname, posPoints, numPoints);
-  _qidToId.open(fname, posQidToId, numQidToId);
-  _curRow += numQidToId;
 
+  // this parses the block to produce a block index
+  _qidToId.open(fname, posQidToId, numQidToId);
+
+  // this also parses the entire block
   openLinePoints(fname, posLinePoints, numLinePoints, posLines, numLines);
 }
 
