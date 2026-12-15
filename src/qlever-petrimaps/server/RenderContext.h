@@ -35,6 +35,8 @@ class RenderContext {
     return _linePoints[i];
   }
   std::vector<unsigned char>& getImage() { return _image; }
+
+  static size_t maxMem(int w, int h, MapStyle style, size_t numThreads);
   void drawLinePoint(size_t tid, int px, int py, double weight, double rasterW,
                      double rasterH, double rad);
   void drawLinePoint(size_t tid, int px, int py, double weight, double rasterW,
@@ -61,15 +63,28 @@ class RenderContext {
     return {((p.getX() - orx) / mercW) * w, h - ((p.getY() - ory) / mercH) * h};
   }
 
+  static util::geo::DPoint mercToPxD(util::geo::DPoint p, double orx,
+                                     double ory, double mercW, double mercH,
+                                     int w, int h) {
+    return {((p.getX() - orx) / mercW) * w, h - ((p.getY() - ory) / mercH) * h};
+  }
+
  private:
   heatmap_stamp_t* rasterStamp(double w, double h) const;
+
+  template <typename V, typename T>
+  V& buffered(std::vector<V>* bufs, size_t tid, T init);
+
+  template <typename T>
+  void drawDensePolyLine(size_t tid, const std::vector<util::geo::Point<T>>& l,
+                         double step, double mind, double val);
 
   std::vector<std::vector<uint32_t>> _points;
   std::vector<std::vector<uint32_t>> _areaFillPoints;
   std::vector<std::vector<uint32_t>> _linePoints;
-  std::vector<std::vector<double>> _weights;
-  std::vector<std::vector<double>> _areaFillWeights;
-  std::vector<std::vector<double>> _lineWeights;
+  std::vector<std::vector<float>> _weights;
+  std::vector<std::vector<float>> _areaFillWeights;
+  std::vector<std::vector<float>> _lineWeights;
   std::vector<std::vector<std::pair<float, float>>> _rasterDims;
   std::vector<unsigned char> _image;
   MapStyle _style;

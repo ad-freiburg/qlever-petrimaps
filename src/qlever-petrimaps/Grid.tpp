@@ -113,6 +113,15 @@ void Grid<V, T, W>::get(size_t x, size_t y, std::vector<V>* s) const {
 
 // _____________________________________________________________________________
 template <typename V, typename T, typename W>
+void Grid<V, T, W>::shrink() {
+  if (!_grid) return;
+  for (size_t i = 0; i < _xWidth * _yHeight; i++) {
+    if (_grid[i]) _grid[i]->shrink_to_fit();
+  }
+}
+
+// _____________________________________________________________________________
+template <typename V, typename T, typename W>
 const std::vector<V>* Grid<V, T, W>::getCell(size_t x, size_t y) const {
   return _grid[y * _xWidth + x];
 }

@@ -181,7 +181,7 @@ class Requestor {
   }
 
   const util::geo::FPoint& getCPoint(size_t lid, OID_TYPE oid) const {
-    return _cache->getPoints()[_objects[_lidToObject[lid]][oid].first];
+    return _objectPoints[_lidToObject[lid]][oid];
   }
 
   const util::geo::FPoint& getDPoint(size_t lid, OID_TYPE oid) const {
@@ -218,20 +218,6 @@ class Requestor {
 
   bool isValidOId(size_t lid, OID_TYPE oid) const {
     return oid < getObjects(lid).size() + getDynamicPoints(lid).size();
-  }
-
-  size_t getLine(GID_TYPE gid) const {
-    return _cache->getLine(LINEID_TYPE{gid - I_OFFSET});
-  }
-
-  size_t getLineEnd(GID_TYPE gid) const {
-    return _cache->getLineEnd(LINEID_TYPE{gid - I_OFFSET});
-  }
-
-  const std::vector<util::geo::Point<int16_t>,
-                    util::no_init_allocator<util::geo::Point<int16_t>>>&
-  getLinePoints() const {
-    return _cache->getLinePoints();
   }
 
   util::geo::DBox getLineBBox(GID_TYPE gid) const {
@@ -347,6 +333,9 @@ class Requestor {
 
   // per distinct geometry column
   std::vector<std::vector<std::pair<GID_TYPE, ROW_TYPE>>> _objects;
+  std::vector<std::vector<util::geo::FPoint,
+                          util::no_init_allocator<util::geo::FPoint>>>
+      _objectPoints;
   std::vector<std::vector<std::pair<util::geo::FPoint, ROW_TYPE>>>
       _dynamicPoints;
   std::vector<std::vector<std::pair<OID_TYPE, std::pair<size_t, size_t>>>>
@@ -354,7 +343,7 @@ class Requestor {
   std::vector<size_t> _numObjects;
 
   // per vid
-  std::vector<std::vector<double>> _vals;
+  std::vector<std::vector<float>> _vals;
   std::vector<double> _valsMax;
   std::vector<double> _valsMin;
 

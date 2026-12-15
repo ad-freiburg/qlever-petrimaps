@@ -41,6 +41,7 @@ void Requestor::request(const std::string& remoteAddr) {
 
   _ready = false;
   _objects.clear();
+  _objectPoints.clear();
   _clusterObjects.clear();
 
   RequestReader reader(_cache->getConfig().backend, _maxMemory,
@@ -81,6 +82,7 @@ void Requestor::request(const std::string& remoteAddr) {
   LOG(INFO) << "[REQUESTOR] ... done";
 
   _objects.resize(_geomColumns.size());
+  _objectPoints.resize(_geomColumns.size());
   _dynamicPoints.resize(_geomColumns.size());
   _clusterObjects.resize(_geomColumns.size());
   _numObjects.resize(_geomColumns.size());
@@ -130,6 +132,11 @@ void Requestor::request(const std::string& remoteAddr) {
     LOG(INFO) << "[REQUESTOR] ... done, got " << _objects[gid].size()
               << " objects.";
 
+    LOG(INFO) << "[REQUESTOR] Reading points from cache...";
+    checkMem(sizeof(util::geo::FPoint) * _objects[gid].size(), _maxMemory);
+    _cache->readPoints(_objects[gid], &_objectPoints[gid]);
+    LOG(INFO) << "[REQUESTOR] ... done";
+
     LOG(INFO) << "[REQUESTOR] Retrieving points dynamically from query...";
 
     // dynamic points present in query
@@ -141,7 +148,8 @@ void Requestor::request(const std::string& remoteAddr) {
 
     LOG(INFO) << "[REQUESTOR] Calculating bounding box of result...";
 
-    size_t NUM_THREADS = std::thread::hardware_concurrency();
+    size_t NUM_THREADS = std::max<size_t>(
+        1, std::min<size_t>(4, std::thread::hardware_concurrency()));
 
     std::vector<util::geo::FBox> pointBoxes(NUM_THREADS);
     std::vector<util::geo::DBox> lineBoxes(NUM_THREADS);
@@ -158,9 +166,8 @@ void Requestor::request(const std::string& remoteAddr) {
         auto geomId = _objects[gid][i].first;
 
         if (geomId < I_OFFSET) {
-          auto pId = geomId;
           pointBoxes[t] =
-              util::geo::extendBox(_cache->getPoints()[pId], pointBoxes[t]);
+              util::geo::extendBox(_objectPoints[gid][i], pointBoxes[t]);
         } else if (geomId < std::numeric_limits<ID_TYPE>::max()) {
           LINEID_TYPE lineId{geomId - I_OFFSET};
 
@@ -294,8 +301,7 @@ void Requestor::request(const std::string& remoteAddr) {
 
           if (clusterI > 0) {
             for (size_t m = 0; m <= clusterI; m++) {
-              const auto& p = _objects[gid][oid - m];
-              _pgrid[gsid].add(_cache->getPoints()[p.first],
+              _pgrid[gsid].add(_objectPoints[gid][oid - m],
                                getValFor(gid, vid, OID_TYPE{oid - m}),
                                OID_TYPE{j});
               if (buildClusters)
@@ -304,7 +310,7 @@ void Requestor::request(const std::string& remoteAddr) {
               j++;
             }
           } else {
-            _pgrid[gsid].add(_cache->getPoints()[geomId],
+            _pgrid[gsid].add(_objectPoints[gid][oid],
                              getValFor(gid, vid, OID_TYPE{oid}), OID_TYPE{oid});
           }
 
@@ -392,14 +398,19 @@ void Requestor::request(const std::string& remoteAddr) {
 #pragma omp section
       {
         size_t i = 0;
+        LinePoints linePoints;
         for (const auto& l : _objects[gid]) {
           if (l.first >= I_OFFSET &&
               l.first < std::numeric_limits<ID_TYPE>::max()) {
             LINEID_TYPE lineId{l.first - I_OFFSET};
             bool lineIsArea = isArea(l.first);
 
-            size_t start = _cache->getLine(lineId);
-            size_t end = _cache->getLineEnd(lineId);
+            try {
+              _cache->readLinePoints(lineId, &linePoints);
+            } catch (...) {
+              ePtr4 = std::current_exception();
+              break;
+            }
 
             double mainX = 0;
             double mainY = 0;
@@ -415,8 +426,7 @@ void Requestor::request(const std::string& remoteAddr) {
             util::geo::FBox fbox;
             util::geo::FPoint lastP;
 
-            for (size_t li = start; li < end; li++) {
-              const auto& cur = _cache->getLinePoints()[li];
+            for (const auto& cur : linePoints) {
 
               if (isMCoord(cur.getX())) {
                 mainX = rmCoord(cur.getX());
@@ -488,6 +498,11 @@ void Requestor::request(const std::string& remoteAddr) {
     if (ePtr2) std::rethrow_exception(ePtr2);
     if (ePtr3) std::rethrow_exception(ePtr3);
     if (ePtr4) std::rethrow_exception(ePtr4);
+
+    _pgrid[gsid].shrink();
+    _lgrid[gsid].shrink();
+    _agrid[gsid].shrink();
+    _lpgrid[gsid].shrink();
   }
 
   _ready = true;
@@ -592,17 +607,19 @@ const ResObj Requestor::getGeom(size_t lid, OID_TYPE oid, double rad) const {
 util::geo::DLine Requestor::extractLineGeom(GID_TYPE gid, double minD) const {
   util::geo::DLine dline;
 
-  size_t start = getLine(gid);
-  size_t end = getLineEnd(gid);
+  LinePoints linePoints;
+  _cache->readLinePoints(LINEID_TYPE{gid - I_OFFSET}, &linePoints);
+  const size_t end = linePoints.size();
+  dline.reserve(end);
 
   double mainX = 0;
   double mainY = 0;
 
   size_t gi = 0;
 
-  for (size_t i = start; i < end; i++) {
+  for (size_t i = 0; i < end; i++) {
     // extract real geom
-    const auto& cur = _cache->getLinePoints()[i];
+    const auto& cur = linePoints[i];
 
     if (isMCoord(cur.getX())) {
       mainX = rmCoord(cur.getX());
@@ -628,21 +645,12 @@ util::geo::DLine Requestor::extractLineGeom(GID_TYPE gid, double minD) const {
 
 // _____________________________________________________________________________
 bool Requestor::isArea(GID_TYPE gid) const {
-  size_t end = getLineEnd(gid);
-
-  if (end == 0) return false;
-
-  return isMCoord(_cache->getLinePoints()[end - 1].getX());
+  return _cache->isArea(LINEID_TYPE{gid - I_OFFSET});
 }
 
 // _____________________________________________________________________________
 bool Requestor::isInnerArea(GID_TYPE gid) const {
-  size_t end = getLineEnd(gid);
-
-  if (end == 0) return false;
-
-  return isMCoord(_cache->getLinePoints()[end - 1].getX()) &&
-         rmCoord(_cache->getLinePoints()[end - 1].getX()) == 1;
+  return _cache->isInnerArea(LINEID_TYPE{gid - I_OFFSET});
 }
 
 // _____________________________________________________________________________
@@ -705,7 +713,7 @@ util::geo::MultiPoint<double> Requestor::geomPointGeoms(size_t lid,
                        _objects[gid][i].second == _objects[gid][oid].second;
        i++) {
     if (_objects[gid][i].first >= I_OFFSET) continue;
-    auto p = _cache->getPoints()[_objects[gid][i].first];
+    auto p = _objectPoints[gid][i];
     points.push_back({p.getX(), p.getY()});
   }
 
@@ -715,7 +723,7 @@ util::geo::MultiPoint<double> Requestor::geomPointGeoms(size_t lid,
          _objects[gid][i].second == _objects[gid][oid].second;
          i--) {
       if (_objects[gid][i].first >= I_OFFSET) continue;
-      auto p = _cache->getPoints()[_objects[gid][i].first];
+      auto p = _objectPoints[gid][i];
       points.push_back({p.getX(), p.getY()});
     }
   }
@@ -837,8 +845,9 @@ bool Requestor::lineIntersects(GID_TYPE gid,
                                const util::geo::DBox& bbox) const {
   const auto& lbox = getLineBBox(gid);
   if (!util::geo::intersects(lbox, bbox)) return false;
-  size_t start = getLine(gid);
-  size_t end = getLineEnd(gid);
+
+  LinePoints linePoints;
+  _cache->readLinePoints(LINEID_TYPE{gid - I_OFFSET}, &linePoints);
 
   util::geo::DPoint curPa, curPb;
   int s = 0;
@@ -846,9 +855,8 @@ bool Requestor::lineIntersects(GID_TYPE gid,
 
   double mainX = 0;
   double mainY = 0;
-  for (size_t i = start; i < end; i++) {
+  for (const auto& cur : linePoints) {
     // extract real geom
-    const auto& cur = getLinePoints()[i];
 
     if (isMCoord(cur.getX())) {
       mainX = rmCoord(cur.getX());

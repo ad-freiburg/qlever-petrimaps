@@ -49,34 +49,52 @@ RenderContext::RenderContext(int w, int h, double orx, double ory, double mercW,
       _orx(orx),
       _ory(ory),
       _mercW(mercW),
-      _mercH(mercH) {
-  for (size_t i = 0; i < _points.size(); i++) {
-    _rasterDims[i].resize(w * h, {1, 1});
-    _weights[i].resize(w * h, 0);
-    _areaFillWeights[i].resize(w * h, 0);
-    _lineWeights[i].resize(w * h, 0);
-  }
+      _mercH(mercH) {}
+
+// _____________________________________________________________________________
+size_t RenderContext::maxMem(int w, int h, MapStyle style, size_t numThreads) {
+  // per thread and pixel: point and line weights and pixel indices
+  size_t perPx = 2 * (sizeof(float) + sizeof(uint32_t));
+
+  // area fill weights and pixel indices, not used for aster maps
+  if (style != RASTER) perPx += sizeof(float) + sizeof(uint32_t);
+
+  // raster dimensions, *only* used for raster maps
+  if (style == RASTER) perPx += sizeof(std::pair<float, float>);
+
+  return static_cast<size_t>(w) * h * (4 + numThreads * perPx);
+}
+
+// _____________________________________________________________________________
+template <typename V, typename T>
+V& RenderContext::buffered(std::vector<V>* buffers, size_t tid, T init) {
+  // only resize them if needed to safe some mem...
+  if ((*buffers)[tid].empty()) (*buffers)[tid].resize(_w * _h, init);
+  return (*buffers)[tid];
 }
 
 // _____________________________________________________________________________
 void RenderContext::drawFillPoint(size_t tid, int px, int py, double weight,
                                   int r) {
+  if (_style != OBJECTS && _style != HEATMAP) return;
+  auto& weights = buffered(&_areaFillWeights, tid, 0.0f);
+
   if (_style == OBJECTS) {
     // for the raw style, increase the size of the points a bit
     for (int x = px - r; x <= px + r; x++) {
       for (int y = py - r; y <= py + r; y++) {
         if (x >= 0 && y >= 0 && x < _w && y < _h) {
-          if (_areaFillWeights[tid][_w * y + x] == 0)
+          if (weights[_w * y + x] == 0)
             _areaFillPoints[tid].push_back(_w * y + x);
-          _areaFillWeights[tid][_w * y + x] += weight;
+          weights[_w * y + x] += weight;
         }
       }
     }
   } else if (_style == HEATMAP) {
     if (px >= 0 && py >= 0 && px < _w && py < _h) {
-      if (_areaFillWeights[tid][_w * py + px] == 0)
+      if (weights[_w * py + px] == 0)
         _areaFillPoints[tid].push_back(_w * py + px);
-      _areaFillWeights[tid][_w * py + px] += weight;
+      weights[_w * py + px] += weight;
     }
   }
 }
@@ -92,7 +110,7 @@ void RenderContext::writeInteriorObjects(heatmap_t* hm) {
         size_t y = p / _w;
         size_t x = p - (y * _w);
         heatmap_add_weighted_point_with_stamp(
-            hm, x, y, std::max(0.0, std::min(1.0, _areaFillWeights[i][p])),
+            hm, x, y, std::max(0.0f, std::min(1.0f, _areaFillWeights[i][p])),
             fillStamp);
       }
     }
@@ -111,29 +129,30 @@ void RenderContext::drawLinePoint(size_t tid, int px, int py, double weight,
 void RenderContext::drawLinePoint(size_t tid, int px, int py, double weight,
                                   double, double, double r) {
   if (r < 0) return;
+  auto& weights = buffered(&_lineWeights, tid, 0.0f);
+
   if (_style == OBJECTS) {
     if (px >= 0 && py >= 0 && px < _w && py < _h) {
       if (abs(ceil(r) - r) > 0.1) {
         if (px + 1 < _w && py + 1 < _h &&
-            _lineWeights[tid][_w * (py + 1) + px + 1] == 0) {
+            weights[_w * (py + 1) + px + 1] == 0) {
           _linePoints[tid].push_back(_w * (py + 1) + px + 1);
-          _lineWeights[tid][_w * (py + 1) + px + 1] = 1;
+          weights[_w * (py + 1) + px + 1] = 1;
         }
-        if (py + 1 < _h && _lineWeights[tid][_w * (py + 1) + px] == 0) {
+        if (py + 1 < _h && weights[_w * (py + 1) + px] == 0) {
           _linePoints[tid].push_back(_w * (py + 1) + px);
-          _lineWeights[tid][_w * (py + 1) + px] = 1;
+          weights[_w * (py + 1) + px] = 1;
         }
       }
-      if (_lineWeights[tid][_w * py + px] == 0) {
+      if (weights[_w * py + px] == 0) {
         _linePoints[tid].push_back(_w * py + px);
-        _lineWeights[tid][_w * py + px] = 1;
+        weights[_w * py + px] = 1;
       }
     }
   } else {
     if (px >= 0 && py >= 0 && px < _w && py < _h) {
-      if (_lineWeights[tid][_w * py + px] == 0)
-        _linePoints[tid].push_back(_w * py + px);
-      _lineWeights[tid][_w * py + px] += weight;
+      if (weights[_w * py + px] == 0) _linePoints[tid].push_back(_w * py + px);
+      weights[_w * py + px] += weight;
     }
   }
 }
@@ -141,30 +160,30 @@ void RenderContext::drawLinePoint(size_t tid, int px, int py, double weight,
 // _____________________________________________________________________________
 void RenderContext::drawPoint(size_t tid, int px, int py, double weight,
                               double rasterW, double rasterH) {
+  auto& weights = buffered(&_weights, tid, 0.0f);
+
   if (_style == RASTER) {
     if (px >= 0 && py >= 0 && px < _w && py < _h) {
-      _rasterDims[tid][_w * py + px] = {rasterW, rasterH};
-      if (_weights[tid][_w * py + px] == 0) {
+      buffered(&_rasterDims, tid, std::make_pair(1.0f, 1.0f))[_w * py + px] = {
+          rasterW, rasterH};
+      if (weights[_w * py + px] == 0) {
         _points[tid].push_back(_w * py + px);
-        _weights[tid][_w * py + px] = weight;
+        weights[_w * py + px] = weight;
       } else {
         // not entirely correct, but looks good on very low zoom levels
         // where many raster cells are rendered onto the same pixel
-        _weights[tid][_w * py + px] =
-            (_weights[tid][_w * py + px] + weight) / 2.0;
+        weights[_w * py + px] = (weights[_w * py + px] + weight) / 2.0;
       }
     }
   } else if (_style == OBJECTS) {
     if (px >= 0 && py >= 0 && px < _w && py < _h) {
-      if (_weights[tid][_w * py + px] == 0)
-        _points[tid].push_back(_w * py + px);
-      _weights[tid][_w * py + px] = 1;
+      if (weights[_w * py + px] == 0) _points[tid].push_back(_w * py + px);
+      weights[_w * py + px] = 1;
     }
   } else {
     if (px >= 0 && py >= 0 && px < _w && py < _h) {
-      if (_weights[tid][_w * py + px] == 0)
-        _points[tid].push_back(_w * py + px);
-      _weights[tid][_w * py + px] += weight;
+      if (weights[_w * py + px] == 0) _points[tid].push_back(_w * py + px);
+      weights[_w * py + px] += weight;
     }
   }
 }
@@ -176,6 +195,7 @@ void RenderContext::drawArea(size_t tid, const util::geo::DLine& line,
 
   // polygon in pixelspace
   util::geo::IPolygon pxPoly;
+  pxPoly.getOuter().reserve(line.size());
   int minY = std::numeric_limits<int>::max();
   int maxY = std::numeric_limits<int>::min();
   int minX = std::numeric_limits<int>::max();
@@ -192,13 +212,9 @@ void RenderContext::drawArea(size_t tid, const util::geo::DLine& line,
   }
 
   if (border) {
-    const auto& denseline = util::geo::sparseify(
-        util::geo::densify(pxPoly.getOuter(),
-                           std::max(0.5, (_ostyle.lineWidth * 1.0) / 4.0)),
-        (_ostyle.lineWidth * 1.0) / 10.0);
-    for (const auto& p : denseline) {
-      drawLinePoint(tid, p.getX(), p.getY(), val, 1, 1);
-    }
+    drawDensePolyLine(tid, pxPoly.getOuter(),
+                      std::max(0.5, (_ostyle.lineWidth * 1.0) / 4.0),
+                      (_ostyle.lineWidth * 1.0) / 10.0, val);
   }
 
   if (line.size() < 3) return;
@@ -223,12 +239,58 @@ void RenderContext::drawArea(size_t tid, const util::geo::DLine& line,
 // _____________________________________________________________________________
 void RenderContext::drawLine(size_t tid, const util::geo::DLine& line,
                              double val) {
-  double res = _mercH / _h;
-  const auto& denseline = util::geo::densify(line, res * 1);
+  util::geo::DLine pxLine;
+  pxLine.reserve(line.size());
+  for (const auto& p : line) {
+    pxLine.push_back(mercToPxD(p, _orx, _ory, _mercW, _mercH, _w, _h));
+  }
 
-  for (const auto& p : denseline) {
-    auto pix = mercToPx(p, _orx, _ory, _mercW, _mercH, _w, _h);
-    drawLinePoint(tid, pix.getX(), pix.getY(), val, 1, 1);
+  drawDensePolyLine(tid, pxLine, 1, 0, val);
+}
+
+// _____________________________________________________________________________
+template <typename T>
+void RenderContext::drawDensePolyLine(size_t tid,
+                                      const std::vector<util::geo::Point<T>>& l,
+                                      double step, double mind, double val) {
+  if (l.empty() || step <= 0) return;
+
+  const util::geo::DBox tile({-1, -1}, {_w, _h});
+
+  util::geo::Point<int> last;
+
+  for (size_t i = 0; i < l.size(); i++) {
+    util::geo::DPoint a(l[i ? i - 1 : 0].getX(), l[i ? i - 1 : 0].getY());
+    util::geo::DPoint b(l[i].getX(), l[i].getY());
+
+    if ((a.getX() < -1 && b.getX() < -1) || (a.getX() > _w && b.getX() > _w) ||
+        (a.getY() < -1 && b.getY() < -1) || (a.getY() > _h && b.getY() > _h)) {
+      continue;
+    }
+
+    const auto& vis =
+        util::geo::intersection(util::geo::DLineSegment{a, b}, tile);
+    if (vis.first.empty()) continue;
+
+    double len = util::geo::dist(a, b);
+    double from = util::geo::dist(a, vis.first);
+    double to = util::geo::dist(a, vis.second);
+
+    for (double k = std::max(1.0, std::ceil(from / step));; k++) {
+      double d = std::min(k * step, len);
+      if (d > to) break;
+
+      double t = len > 0 ? d / len : 1;
+      util::geo::Point<int> p(a.getX() + t * (b.getX() - a.getX()),
+                              a.getY() + t * (b.getY() - a.getY()));
+
+      if (last.empty() || util::geo::dist(p, last) >= mind) {
+        drawLinePoint(tid, p.getX(), p.getY(), val, 1, 1);
+        last = p;
+      }
+
+      if (d == len) break;
+    }
   }
 }
 
@@ -348,7 +410,7 @@ void RenderContext::writeHeatmap(heatmap_t* hm) {
         size_t y = p / _w;
         size_t x = p - (y * _w);
         heatmap_add_weighted_point_with_stamp(
-            hm, x, y, std::max(0.0, _areaFillWeights[i][p]), fillStamp);
+            hm, x, y, std::max(0.0f, _areaFillWeights[i][p]), fillStamp);
       }
     }
     heatmap_stamp_free(fillStamp);
