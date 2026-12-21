@@ -56,7 +56,11 @@ struct RequestorConfig {
                    std::to_string(layer.rasterH) + "|" + layer.color + "|" +
                    layer.id + "|" + layer.name + "|" + layer.style + "|" +
                    layer.colorscheme + "|" + layer.toggle + "|" +
-                   layer.rasterMetaField + "|" + (layer.enabled ? "1" : "0");
+                   layer.rasterMetaField + "|" + (layer.enabled ? "1" : "0") +
+                   "|" + std::to_string(layer.objectStyle.pointRadius) + "|" +
+                   std::to_string(layer.objectStyle.lineWidth) + "|" +
+                   std::to_string(layer.objectStyle.fillOpacity) + "|" +
+                   std::to_string(layer.objectStyle.lineOpacity);
     return std::to_string(hashF(query + layersStr));
   }
 };
@@ -309,6 +313,12 @@ class Requestor {
   std::string prepQuery(std::string query, std::vector<std::string> columns,
                         std::string sortBy) const;
   std::string prepQueryRow(std::string query, uint64_t row) const;
+
+  // The fill query for the geometry cache of a single query in lazy mode: the
+  // non-point geometries of the given geometry columns of the query, one row
+  // per row of the result
+  static std::string lazyFillQuery(const std::string& query,
+                                   const std::vector<std::string>& geomColumns);
 
   std::vector<std::pair<util::geo::FPoint, ROW_TYPE>> getDynamicPoints(
       const std::vector<IdMapping>& ids) const;

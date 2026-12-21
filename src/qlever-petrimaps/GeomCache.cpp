@@ -281,8 +281,7 @@ double GeomCache::getLoadStatusPercent(bool total) {
 
     case _LoadStatusStages::ParseIds:
       totalPercent = parsePercent;
-      totalPercent +=
-          cur / static_cast<double>(_totalSize) * parseIdsPercent;
+      totalPercent += cur / static_cast<double>(_totalSize) * parseIdsPercent;
       break;
 
     case _LoadStatusStages::FromFile:
@@ -425,7 +424,8 @@ void GeomCache::request() {
   _totalSize = requestSize();
   _geometryDuplicates = 0;
 
-  if (_totalSize == 0) {
+  // In lazy mode, a result without non-point geometries is the normal case.
+  if (_totalSize == 0 && !_lazy) {
     LOG(WARN)
         << "Could not determine number of rows, or number of rows was 0 (this "
            "may happen if your dataset only contains folded points)";
@@ -437,6 +437,15 @@ void GeomCache::request() {
   closeQidToIdOut();
   closeLinePoints();
 
+  if (_pointsF.is_open()) _pointsF.close();
+  _pointsF.clear();
+  if (_linePointsF.is_open()) _linePointsF.close();
+  _linePointsF.clear();
+  if (_linesF.is_open()) _linesF.close();
+  _linesF.clear();
+  if (_qidToIdF.is_open()) _qidToIdF.close();
+  _qidToIdF.clear();
+
   _lastQidToId = {std::numeric_limits<QLEVER_ID_TYPE>::max(),
                   ID_TYPE{std::numeric_limits<RAW_ID_TYPE>::max()}};
 
@@ -446,23 +455,23 @@ void GeomCache::request() {
   auto mode = std::ios::out | std::ios::in | std::ios::binary;
 
   std::string pointsFName;
-  _pointsTmpFd = util::getTmpF(_cacheDir, "points", "", &pointsFName);
+  _pointsTmpFd = util::getTmpF(_cacheDir, ".points", "", &pointsFName);
   _pointsF.open(pointsFName, mode);
   unlink(pointsFName.c_str());
 
   std::string linePointsFName;
   _linePointsTmpFd =
-      util::getTmpF(_cacheDir, "linepoints", "", &linePointsFName);
+      util::getTmpF(_cacheDir, ".linepoints", "", &linePointsFName);
   _linePointsF.open(linePointsFName, mode);
   unlink(linePointsFName.c_str());
 
   std::string linesFName;
-  _linesTmpFd = util::getTmpF(_cacheDir, "lines", "", &linesFName);
+  _linesTmpFd = util::getTmpF(_cacheDir, ".lines", "", &linesFName);
   _linesF.open(linesFName, mode);
   unlink(linesFName.c_str());
 
   std::string qidToIdFName;
-  _qidToIdOutFd = util::getTmpF(_cacheDir, "qidtoid", "", &qidToIdFName);
+  _qidToIdOutFd = util::getTmpF(_cacheDir, ".qidtoid", "", &qidToIdFName);
   _qidToIdF.open(qidToIdFName, mode);
   unlink(qidToIdFName.c_str());
 
@@ -528,12 +537,27 @@ void GeomCache::requestIds() {
   _qidToIdOutSorted = true;
   _qidToIdOutBuf.reserve(QID_TO_ID_OUT_BUF);
 
-  size_t lastNum = -1;
+  if (_lazy) {
+    while (_hasNextPlaceholder) {
+      QLEVER_ID_TYPE row = ++_curRow;
+      writeQidToId({row, _nextPlaceholder.id});
+      readPlaceholder();
 
-  while (lastNum != 0) {
-    size_t offset = _curRow;
-    requestIdPart(offset);
-    lastNum = _curRow - offset;
+      while (_hasNextPlaceholder && _nextPlaceholder.qid == 1) {
+        writeQidToId({row, _nextPlaceholder.id});
+        readPlaceholder();
+      }
+    }
+
+    _numRows = _curRow;
+  } else {
+    size_t lastNum = -1;
+
+    while (lastNum != 0) {
+      size_t offset = _curRow;
+      requestIdPart(offset);
+      lastNum = _curRow - offset;
+    }
   }
 
   if (_curRow != _totalSize) {
@@ -560,7 +584,7 @@ void GeomCache::requestIds() {
     LOG(WARN) << "[GEOMCACHE] Results were not sorted by qlever ID, sorting "
               << _qidToIdOutSize << " entries...";
 
-    int sortedFd = util::getTmpFUnlinked(_cacheDir, "qidtoidsorted");
+    int sortedFd = util::getTmpFUnlinked(_cacheDir, ".qidtoidsorted");
     size_t numThreads = std::max<size_t>(
         1, std::min<size_t>(4, std::thread::hardware_concurrency()));
     size_t maxMem = std::min<size_t>(_maxMemory, QID_TO_ID_SORT_MEM);
@@ -646,11 +670,14 @@ std::string GeomCache::queryFields(std::string query, size_t offset,
                                    size_t limit) const {
   std::stringstream ss;
 
-  if (util::toLower(query).find("limit") == std::string::npos) {
+  // A custom fill query may bring its own LIMIT and OFFSET. The fill query of
+  // a lazy cache contains the user's query (which may have a LIMIT of its own
+  // in the subquery), so it always gets the outer pagination.
+  if (_lazy || util::toLower(query).find("limit") == std::string::npos) {
     query += " LIMIT " + std::to_string(limit);
   }
 
-  if (util::toLower(query).find("offset") == std::string::npos) {
+  if (_lazy || util::toLower(query).find("offset") == std::string::npos) {
     query += " OFFSET " + std::to_string(offset);
   }
 
@@ -983,7 +1010,8 @@ void GeomCache::readLinePoints(LINEID_TYPE lineId, LinePoints* buf) const {
   size_t id = lineId;
   size_t startEnd[2] = {0, _linePoints.size()};
   _lines.read(id, id + 1 < _lines.size() ? 2 : 1, startEnd);
-  if (startEnd[1] < startEnd[0]) throw std::runtime_error("Corrupted cache file");
+  if (startEnd[1] < startEnd[0])
+    throw std::runtime_error("Corrupted cache file");
 
   buf->resize(startEnd[1] - startEnd[0]);
   _linePoints.read(startEnd[0], startEnd[1] - startEnd[0], buf->data());
@@ -1013,8 +1041,6 @@ void GeomCache::openLinePoints(const std::string& fname, size_t linePointsOff,
   closeLinePoints();
   _linePoints.open(fname, linePointsOff, numLinePoints);
   _lines.open(fname, linesOff, numLines);
-
-  buildLineMetas();
 }
 
 // _____________________________________________________________________________
@@ -1206,12 +1232,16 @@ void GeomCache::fromDisk(const std::string& fname) {
 
   // this also parses the entire block
   openLinePoints(fname, posLinePoints, numLinePoints, posLines, numLines);
+  buildLineMetas();
 }
 
 // _____________________________________________________________________________
 GeomCache::DiskOffsets GeomCache::serializeToDisk(
     const std::string& fname) const {
-  const std::string tmpFname = fname + ".tmp";
+  size_t base = fname.rfind('/') + 1;
+  std::string tmpFname = fname + ".tmp";
+  if (fname[base] != '.') tmpFname.insert(base, ".");
+
   std::ofstream f;
   f.open(tmpFname, std::ios::binary);
   if (!f) throw std::runtime_error("Could not open " + tmpFname);
@@ -1342,7 +1372,13 @@ std::string GeomCache::load() {
     throw std::runtime_error(ss.str());
   }
 
-  if (_persistOnDisk) {
+  if (_lazy) {
+    // The backend cache stays empty, the geometries of each query are fetched
+    // by the `Requestor` into a cache of its own (see `fill`).
+    _indexHash = requestIndexHash();
+    LOG(INFO) << "Index hash is '" << _indexHash
+              << "', lazy mode (no geometries are cached per backend)";
+  } else if (_persistOnDisk) {
     std::string backend = getConfig().backend;
     util::replaceAll(backend, "/", "#");
     std::string cacheFile = _cacheDir + "/" + backend;
@@ -1371,30 +1407,13 @@ std::string GeomCache::load() {
       _qidToId.open(cacheFile, offs.qidToId, _qidToIdOutSize);
       openLinePoints(cacheFile, offs.linePoints, _linePointsFSize, offs.lines,
                      _linesFSize);
+      buildLineMetas();
       closeQidToIdOut();
     }
   } else {
     _indexHash = requestIndexHash();
     LOG(INFO) << "Index hash is '" << _indexHash << "'";
-    request();
-    requestIds();
-
-    std::string tmpFile = util::getTmpFName(_cacheDir, "petrimaps-cache", "");
-
-    try {
-      LOG(INFO) << "Serializing to temporary cache file " << tmpFile << "...";
-      auto offs = serializeToDisk(tmpFile);
-      LOG(INFO) << "done ...";
-      _points.open(tmpFile, offs.points, _pointsFSize);
-      _qidToId.open(tmpFile, offs.qidToId, _qidToIdOutSize);
-      openLinePoints(tmpFile, offs.linePoints, _linePointsFSize, offs.lines,
-                     _linesFSize);
-    } catch (...) {
-      unlink(tmpFile.c_str());
-      throw;
-    }
-    unlink(tmpFile.c_str());
-    closeQidToIdOut();
+    buildInTmpFile();
   }
 
   // read raster meta data
@@ -1406,4 +1425,41 @@ std::string GeomCache::load() {
   _loadStatusStage = Finished;
 
   return _indexHash;
+}
+
+// _____________________________________________________________________________
+void GeomCache::fill() {
+  std::lock_guard<std::mutex> guard(_m);
+
+  buildInTmpFile();
+
+  _ready = true;
+  _loadStatusStage = Finished;
+}
+
+// _____________________________________________________________________________
+void GeomCache::buildInTmpFile() {
+  request();
+  requestIds();
+
+  std::string tmpFile = util::getTmpFName(_cacheDir, ".petrimaps-cache", "");
+
+  try {
+    LOG(INFO) << "[GEOMCACHE] Serializing to temporary cache file " << tmpFile
+              << "...";
+    auto offs = serializeToDisk(tmpFile);
+    LOG(INFO) << "done ...";
+    _points.open(tmpFile, offs.points, _pointsFSize);
+    _qidToId.open(tmpFile, offs.qidToId, _qidToIdOutSize);
+    openLinePoints(tmpFile, offs.linePoints, _linePointsFSize, offs.lines,
+                   _linesFSize);
+  } catch (...) {
+    unlink(tmpFile.c_str());
+    throw;
+  }
+
+  unlink(tmpFile.c_str());
+
+  buildLineMetas();
+  closeQidToIdOut();
 }

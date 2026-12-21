@@ -136,13 +136,14 @@ static bool printWKTFeature(std::stringstream& ss, const std::string& wkt,
 Server::Server(size_t maxMemory, const std::string& cacheDir, int cacheLifetime,
                size_t autoThreshold,
                std::map<std::string, GeomCacheConfig> cacheConfigs,
-               const std::string& accessToken)
+               const std::string& accessToken, bool lazy)
     : _maxMemory(maxMemory),
       _cacheDir(cacheDir),
       _cacheLifetime(cacheLifetime),
       _autoThreshold(autoThreshold),
       _cacheConfigs(cacheConfigs),
-      _accessToken(accessToken) {
+      _accessToken(accessToken),
+      _lazy(lazy) {
   std::thread t(&Server::clearOldSessions, this);
   t.detach();
 }
@@ -444,7 +445,13 @@ util::http::Answer Server::handleHeatMapReq(const Params& pars,
   LOG(INFO) << "[SERVER] Render threads: " << numRenderThreads;
 
   checkMem(RenderContext::maxMem(w, h, style, numRenderThreads), _maxMemory);
-  RenderContext rcontext(w, h, orx, ory, mercW, mercH, style, lcfg.objectStyle,
+
+  // Draw points twice as large on the three highest zoom levels (17 and above,
+  // where a pixel covers less than 1.2 m at the equator).
+  ObjectStyle ostyle = lcfg.objectStyle;
+  if (res < 1.5) ostyle.pointRadius *= 2;
+
+  RenderContext rcontext(w, h, orx, ory, mercW, mercH, style, ostyle,
                          numRenderThreads);
 
   // POINTS
@@ -1997,13 +2004,20 @@ util::http::Answer Server::handleQueryReq(const Params& pars,
 
   if (pars.count("cfg") != 0 && !pars.find("cfg")->second.empty()) {
     rcfg = getRequestorCfgFromJSON(pars.find("cfg")->second);
-  } else if (pars.count("query") != 0 && !pars.find("query")->second.empty()) {
-    rcfg =
-        getDefaultRequestorCfg(backendCfg.backend, pars.find("query")->second);
+  }
+
+  // The `query` parameter takes precedence over a query in `cfg`, and a config
+  // without layers (the QLever UI sends `cfg={}`) gets the default layers.
+  if (pars.count("query") != 0 && !pars.find("query")->second.empty()) {
+    rcfg.query = pars.find("query")->second;
   }
 
   if (rcfg.query.size() == 0)
     throw std::invalid_argument("No query specified.");
+
+  if (rcfg.layers.empty()) {
+    rcfg = getDefaultRequestorCfg(backendCfg.backend, rcfg.query);
+  }
 
   LOG(INFO) << "[SERVER] Queried backend is " << backendCfg.backend;
   auto mq = petrimaps::getMainQuery(rcfg.query);
@@ -2033,7 +2047,6 @@ util::http::Answer Server::handleQueryReq(const Params& pars,
       sessionId = _queryCache[queryId];
       reqor = _rs[sessionId];
     } else {
-
       reqor = std::shared_ptr<Requestor>(
           new Requestor(_caches[backendCfg.backend], rcfg, _maxMemory));
 
@@ -2310,15 +2323,6 @@ util::http::Answer Server::handleLoadStatusReq(const Params& pars,
   return ans;
 }
 
-// _____________________________________________________________________________
-std::string Server::getFreeLayerId() const {
-  std::random_device dev;
-  std::mt19937 rng(dev());
-  std::uniform_int_distribution<std::mt19937::result_type> d(
-      1, std::numeric_limits<int>::max());
-
-  return std::to_string(d(rng));
-}
 
 // _____________________________________________________________________________
 std::string Server::getSessionId() const {
@@ -2354,8 +2358,8 @@ void Server::createCache(const GeomCacheConfig& cfg) const {
                   << cfg.fillQuery;
       }
     } else {
-      cache = std::shared_ptr<GeomCache>(
-          new GeomCache(cfg, _maxMemory, _cacheDir, !_cacheDir.empty()));
+      cache = std::shared_ptr<GeomCache>(new GeomCache(
+          cfg, _maxMemory, _cacheDir, !_cacheDir.empty(), _lazy));
       _caches[cfg.backend] = cache;
     }
   }
@@ -2439,8 +2443,6 @@ RequestorConfig Server::getRequestorCfgFromJSON(
               curField.group = layer.value()["group"].get<std::string>();
             if (curField.name.size() == 0) curField.name = curField.geomField;
 
-            // always assign an ID
-            if (curField.id.size() == 0) curField.id = getFreeLayerId();
             ret.layers.push_back(curField);
           }
         }
@@ -2448,6 +2450,19 @@ RequestorConfig Server::getRequestorCfgFromJSON(
     }
   } catch (const std::runtime_error& e) {
     LOG(ERROR) << "[SERVER] " << e.what();
+  }
+
+  std::set<std::string> ids;
+  for (const auto& layer : ret.layers) {
+    if (layer.id.size()) ids.insert(layer.id);
+  }
+
+  for (size_t i = 0; i < ret.layers.size(); i++) {
+    if (ret.layers[i].id.size()) continue;
+    std::string id = "layer" + std::to_string(i);
+    while (ids.count(id)) id += "_";
+    ids.insert(id);
+    ret.layers[i].id = id;
   }
 
   return ret;

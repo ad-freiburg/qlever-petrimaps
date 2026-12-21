@@ -108,12 +108,34 @@ class GeomCache {
         _curRow(0) {}
 
   GeomCache(const GeomCacheConfig& config, size_t maxMemory,
-            const std::string& cacheDir, bool persistOnDisk)
+            const std::string& cacheDir, bool persistOnDisk, bool lazy = false)
       : _config(config),
         _maxMemory(maxMemory),
         _cacheDir(cacheDir.empty() ? util::getTmpDir() : cacheDir),
         _persistOnDisk(persistOnDisk),
-        _curRow(0) {}
+        _curRow(0),
+        _lazy(lazy) {
+    // A lazy backend cache never fills, there is nothing to report progress on.
+    if (_lazy) _loadStatusStage = Finished;
+  }
+
+  // A cache for the geometries of a single query, with the settings of the
+  // backend cache (URL, point format, raster meta data, index hash) but an own
+  // fill query, see `fill` and `Requestor::lazyFillQuery`. It is never
+  // persisted on disk.
+  GeomCache(const GeomCache& backendCache, const std::string& fillQuery)
+      : _config(backendCache._config),
+        _maxMemory(backendCache._maxMemory),
+        _cacheDir(backendCache._cacheDir),
+        _persistOnDisk(false),
+        _indexHash(backendCache._indexHash),
+        _geoPointFormat(backendCache._geoPointFormat),
+        _rasterMeta(backendCache._rasterMeta),
+        _curRow(0),
+        _lazy(true) {
+    _config.fillQuery = fillQuery;
+    _loadStatusStage = Finished;
+  }
 
   ~GeomCache() {
     closeQidToIdOut();
@@ -145,6 +167,16 @@ class GeomCache {
   }
 
   std::string load();
+
+  // Fetch the geometries of the fill query from the backend (no disk cache
+  // involved), used for the per-query caches in lazy mode.
+  void fill();
+
+  // In lazy mode, the backend cache stays empty and each query gets a cache of
+  // its own with only the non-point geometries of its result.
+  bool isLazy() const { return _lazy; }
+
+  size_t getNumRows() const { return _numRows; }
 
   void request();
   size_t requestSize();
@@ -250,6 +282,10 @@ class GeomCache {
                                  util::geo::CRSType sourceCRS) {
     return util::geo::projectToWebMerc<double>(p, sourceCRS);
   }
+
+  // Fetch the geometries from the backend and serialize them into a temporary
+  // (immediately unlinked) cache file in the cache dir.
+  void buildInTmpFile();
 
   void openLinePoints(const std::string& fname, size_t linePointsOff,
                       size_t numLinePoints, size_t linesOff, size_t numLines);
@@ -364,6 +400,11 @@ class GeomCache {
   std::vector<IdMapping> _qidToIdOutBuf;
   QLEVER_ID_TYPE _qidToIdOutLastQid = 0;
   bool _qidToIdOutSorted = true;
+
+  bool _lazy = false;
+
+  // number of rows of the fill query, set in `requestIds` in lazy mode
+  size_t _numRows = 0;
 };
 }  // namespace petrimaps
 
