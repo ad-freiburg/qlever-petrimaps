@@ -150,7 +150,11 @@ int main(int argc, char** argv) {
 
     if (dir != nullptr) {
       while ((entry = readdir(dir)) != nullptr) {
-        std::string fullpath = cacheDir + "/" + entry->d_name;
+        std::string name = entry->d_name;
+        std::string fullpath = cacheDir + "/" + name;
+
+        // ignore dot files...
+        if (name.empty() || name[0] == '.') continue;
 
         struct stat sb;
         if (stat(fullpath.c_str(), &sb) == 0) {
@@ -168,9 +172,6 @@ int main(int argc, char** argv) {
 
     if (accessToken.size() == 0)
       LOG(WARN) << "No access token (-x) specified, this is a security risk.";
-
-    if (lazy && cacheDir.size())
-      LOG(WARN) << "Lazy mode (-l), the cache dir (-c) is not used.";
 
     LOG(INFO) << "Starting server...";
     LOG(INFO) << "Max memory is " << maxMemoryGB << " GB...";

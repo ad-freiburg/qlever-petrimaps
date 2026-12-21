@@ -2047,7 +2047,6 @@ util::http::Answer Server::handleQueryReq(const Params& pars,
       sessionId = _queryCache[queryId];
       reqor = _rs[sessionId];
     } else {
-
       reqor = std::shared_ptr<Requestor>(
           new Requestor(_caches[backendCfg.backend], rcfg, _maxMemory));
 
@@ -2324,15 +2323,6 @@ util::http::Answer Server::handleLoadStatusReq(const Params& pars,
   return ans;
 }
 
-// _____________________________________________________________________________
-std::string Server::getFreeLayerId() const {
-  std::random_device dev;
-  std::mt19937 rng(dev());
-  std::uniform_int_distribution<std::mt19937::result_type> d(
-      1, std::numeric_limits<int>::max());
-
-  return std::to_string(d(rng));
-}
 
 // _____________________________________________________________________________
 std::string Server::getSessionId() const {
@@ -2453,8 +2443,6 @@ RequestorConfig Server::getRequestorCfgFromJSON(
               curField.group = layer.value()["group"].get<std::string>();
             if (curField.name.size() == 0) curField.name = curField.geomField;
 
-            // always assign an ID
-            if (curField.id.size() == 0) curField.id = getFreeLayerId();
             ret.layers.push_back(curField);
           }
         }
@@ -2462,6 +2450,19 @@ RequestorConfig Server::getRequestorCfgFromJSON(
     }
   } catch (const std::runtime_error& e) {
     LOG(ERROR) << "[SERVER] " << e.what();
+  }
+
+  std::set<std::string> ids;
+  for (const auto& layer : ret.layers) {
+    if (layer.id.size()) ids.insert(layer.id);
+  }
+
+  for (size_t i = 0; i < ret.layers.size(); i++) {
+    if (ret.layers[i].id.size()) continue;
+    std::string id = "layer" + std::to_string(i);
+    while (ids.count(id)) id += "_";
+    ids.insert(id);
+    ret.layers[i].id = id;
   }
 
   return ret;

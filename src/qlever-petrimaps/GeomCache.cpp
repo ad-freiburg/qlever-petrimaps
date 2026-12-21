@@ -281,8 +281,7 @@ double GeomCache::getLoadStatusPercent(bool total) {
 
     case _LoadStatusStages::ParseIds:
       totalPercent = parsePercent;
-      totalPercent +=
-          cur / static_cast<double>(_totalSize) * parseIdsPercent;
+      totalPercent += cur / static_cast<double>(_totalSize) * parseIdsPercent;
       break;
 
     case _LoadStatusStages::FromFile:
@@ -438,6 +437,15 @@ void GeomCache::request() {
   closeQidToIdOut();
   closeLinePoints();
 
+  if (_pointsF.is_open()) _pointsF.close();
+  _pointsF.clear();
+  if (_linePointsF.is_open()) _linePointsF.close();
+  _linePointsF.clear();
+  if (_linesF.is_open()) _linesF.close();
+  _linesF.clear();
+  if (_qidToIdF.is_open()) _qidToIdF.close();
+  _qidToIdF.clear();
+
   _lastQidToId = {std::numeric_limits<QLEVER_ID_TYPE>::max(),
                   ID_TYPE{std::numeric_limits<RAW_ID_TYPE>::max()}};
 
@@ -447,23 +455,23 @@ void GeomCache::request() {
   auto mode = std::ios::out | std::ios::in | std::ios::binary;
 
   std::string pointsFName;
-  _pointsTmpFd = util::getTmpF(_cacheDir, "points", "", &pointsFName);
+  _pointsTmpFd = util::getTmpF(_cacheDir, ".points", "", &pointsFName);
   _pointsF.open(pointsFName, mode);
   unlink(pointsFName.c_str());
 
   std::string linePointsFName;
   _linePointsTmpFd =
-      util::getTmpF(_cacheDir, "linepoints", "", &linePointsFName);
+      util::getTmpF(_cacheDir, ".linepoints", "", &linePointsFName);
   _linePointsF.open(linePointsFName, mode);
   unlink(linePointsFName.c_str());
 
   std::string linesFName;
-  _linesTmpFd = util::getTmpF(_cacheDir, "lines", "", &linesFName);
+  _linesTmpFd = util::getTmpF(_cacheDir, ".lines", "", &linesFName);
   _linesF.open(linesFName, mode);
   unlink(linesFName.c_str());
 
   std::string qidToIdFName;
-  _qidToIdOutFd = util::getTmpF(_cacheDir, "qidtoid", "", &qidToIdFName);
+  _qidToIdOutFd = util::getTmpF(_cacheDir, ".qidtoid", "", &qidToIdFName);
   _qidToIdF.open(qidToIdFName, mode);
   unlink(qidToIdFName.c_str());
 
@@ -576,7 +584,7 @@ void GeomCache::requestIds() {
     LOG(WARN) << "[GEOMCACHE] Results were not sorted by qlever ID, sorting "
               << _qidToIdOutSize << " entries...";
 
-    int sortedFd = util::getTmpFUnlinked(_cacheDir, "qidtoidsorted");
+    int sortedFd = util::getTmpFUnlinked(_cacheDir, ".qidtoidsorted");
     size_t numThreads = std::max<size_t>(
         1, std::min<size_t>(4, std::thread::hardware_concurrency()));
     size_t maxMem = std::min<size_t>(_maxMemory, QID_TO_ID_SORT_MEM);
@@ -1002,7 +1010,8 @@ void GeomCache::readLinePoints(LINEID_TYPE lineId, LinePoints* buf) const {
   size_t id = lineId;
   size_t startEnd[2] = {0, _linePoints.size()};
   _lines.read(id, id + 1 < _lines.size() ? 2 : 1, startEnd);
-  if (startEnd[1] < startEnd[0]) throw std::runtime_error("Corrupted cache file");
+  if (startEnd[1] < startEnd[0])
+    throw std::runtime_error("Corrupted cache file");
 
   buf->resize(startEnd[1] - startEnd[0]);
   _linePoints.read(startEnd[0], startEnd[1] - startEnd[0], buf->data());
@@ -1032,8 +1041,6 @@ void GeomCache::openLinePoints(const std::string& fname, size_t linePointsOff,
   closeLinePoints();
   _linePoints.open(fname, linePointsOff, numLinePoints);
   _lines.open(fname, linesOff, numLines);
-
-  buildLineMetas();
 }
 
 // _____________________________________________________________________________
@@ -1225,12 +1232,16 @@ void GeomCache::fromDisk(const std::string& fname) {
 
   // this also parses the entire block
   openLinePoints(fname, posLinePoints, numLinePoints, posLines, numLines);
+  buildLineMetas();
 }
 
 // _____________________________________________________________________________
 GeomCache::DiskOffsets GeomCache::serializeToDisk(
     const std::string& fname) const {
-  const std::string tmpFname = fname + ".tmp";
+  size_t base = fname.rfind('/') + 1;
+  std::string tmpFname = fname + ".tmp";
+  if (fname[base] != '.') tmpFname.insert(base, ".");
+
   std::ofstream f;
   f.open(tmpFname, std::ios::binary);
   if (!f) throw std::runtime_error("Could not open " + tmpFname);
@@ -1396,6 +1407,7 @@ std::string GeomCache::load() {
       _qidToId.open(cacheFile, offs.qidToId, _qidToIdOutSize);
       openLinePoints(cacheFile, offs.linePoints, _linePointsFSize, offs.lines,
                      _linesFSize);
+      buildLineMetas();
       closeQidToIdOut();
     }
   } else {
@@ -1430,10 +1442,11 @@ void GeomCache::buildInTmpFile() {
   request();
   requestIds();
 
-  std::string tmpFile = util::getTmpFName(_cacheDir, "petrimaps-cache", "");
+  std::string tmpFile = util::getTmpFName(_cacheDir, ".petrimaps-cache", "");
 
   try {
-    LOG(INFO) << "Serializing to temporary cache file " << tmpFile << "...";
+    LOG(INFO) << "[GEOMCACHE] Serializing to temporary cache file " << tmpFile
+              << "...";
     auto offs = serializeToDisk(tmpFile);
     LOG(INFO) << "done ...";
     _points.open(tmpFile, offs.points, _pointsFSize);
@@ -1444,6 +1457,9 @@ void GeomCache::buildInTmpFile() {
     unlink(tmpFile.c_str());
     throw;
   }
+
   unlink(tmpFile.c_str());
+
+  buildLineMetas();
   closeQidToIdOut();
 }

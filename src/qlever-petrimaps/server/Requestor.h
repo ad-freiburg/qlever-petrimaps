@@ -56,7 +56,11 @@ struct RequestorConfig {
                    std::to_string(layer.rasterH) + "|" + layer.color + "|" +
                    layer.id + "|" + layer.name + "|" + layer.style + "|" +
                    layer.colorscheme + "|" + layer.toggle + "|" +
-                   layer.rasterMetaField + "|" + (layer.enabled ? "1" : "0");
+                   layer.rasterMetaField + "|" + (layer.enabled ? "1" : "0") +
+                   "|" + std::to_string(layer.objectStyle.pointRadius) + "|" +
+                   std::to_string(layer.objectStyle.lineWidth) + "|" +
+                   std::to_string(layer.objectStyle.fillOpacity) + "|" +
+                   std::to_string(layer.objectStyle.lineOpacity);
     return std::to_string(hashF(query + layersStr));
   }
 };
