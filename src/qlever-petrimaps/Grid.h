@@ -72,6 +72,8 @@ class Grid {
   void add(const util::geo::Point<T>& box, W weight, const V& val);
   void add(size_t x, size_t y, W weight, V val);
 
+  void shrink();
+
   void get(const util::geo::Box<T>& btbox, std::unordered_set<V>* s) const;
   void get(size_t x, size_t y, std::unordered_set<V>* s) const;
   void get(const util::geo::Box<T>& btbox, std::vector<V>* s) const;
