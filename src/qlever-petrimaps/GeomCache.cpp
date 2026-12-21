@@ -529,12 +529,27 @@ void GeomCache::requestIds() {
   _qidToIdOutSorted = true;
   _qidToIdOutBuf.reserve(QID_TO_ID_OUT_BUF);
 
-  size_t lastNum = -1;
+  if (_lazy) {
+    while (_hasNextPlaceholder) {
+      QLEVER_ID_TYPE row = ++_curRow;
+      writeQidToId({row, _nextPlaceholder.id});
+      readPlaceholder();
 
-  while (lastNum != 0) {
-    size_t offset = _curRow;
-    requestIdPart(offset);
-    lastNum = _curRow - offset;
+      while (_hasNextPlaceholder && _nextPlaceholder.qid == 1) {
+        writeQidToId({row, _nextPlaceholder.id});
+        readPlaceholder();
+      }
+    }
+
+    _numRows = _curRow;
+  } else {
+    size_t lastNum = -1;
+
+    while (lastNum != 0) {
+      size_t offset = _curRow;
+      requestIdPart(offset);
+      lastNum = _curRow - offset;
+    }
   }
 
   if (_curRow != _totalSize) {

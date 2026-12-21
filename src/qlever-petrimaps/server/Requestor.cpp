@@ -53,6 +53,9 @@ void Requestor::request(const std::string& remoteAddr) {
   if (_geomColumns.size()) {
     _sortColumn = _geomColumns.front();
 
+    // in lazy mode, sort by ALL geom columns to get reproducible results
+    if (_cache->isLazy()) _sortColumn = util::implode(_geomColumns, " ");
+
     auto wantCols = _geomColumns;
 
     // value columns come after geom columns
@@ -69,13 +72,31 @@ void Requestor::request(const std::string& remoteAddr) {
 
     reader.requestIds(prepedGeomQuery, remoteAddr);
 
-    // In lazy mode, the backend cache is empty. Fetch the non-point geometries
-    // of this query into a cache of its own and use that from now on.
     if (_cache->isLazy()) {
+      auto pointDatatype = _cache->getGeoPointFormat().datatype;
+      QLEVER_ID_TYPE numRows = 0;
+      for (auto& ids : reader._ids) {
+        for (auto& idm : ids) {
+          if (idm.qid == 0 || idDatatype(idm.qid) == pointDatatype) continue;
+          idm.qid = ++numRows;
+        }
+      }
+
       auto queryCache = std::make_shared<GeomCache>(
           *_cache, lazyFillQuery(_rcfg.query, _geomColumns));
       queryCache->fill();
       _cache = queryCache;
+
+      if (queryCache->getNumRows() != numRows) {
+        LOG(WARN) << "[REQUESTOR] Expected " << numRows
+                  << " non-point geometries from the lazy fill query, but got "
+                  << queryCache->getNumRows() << ", dropping them";
+        for (auto& ids : reader._ids) {
+          for (auto& idm : ids) {
+            if (idDatatype(idm.qid) != pointDatatype) idm.qid = 0;
+          }
+        }
+      }
     }
   }
 
@@ -612,6 +633,10 @@ std::string Requestor::lazyFillQuery(
   std::string prefixes = query.substr(0, r.first);
   std::string body = query.substr(r.first, r.second - r.first);
 
+  std::string sortBy = util::implode(geomColumns, " ");
+  std::string sorted = "{ SELECT " + sortBy + " WHERE { " + body +
+                       " } INTERNAL SORT BY " + sortBy + " }";
+
   // One subquery per geometry column, each projecting that column to
   // `?geometry`, combined by UNION.
   //
@@ -623,14 +648,13 @@ std::string Requestor::lazyFillQuery(
     subqueries +=
         "{ SELECT (?petrimaps_internal_geometry AS ?geometry) WHERE "
         "{ { SELECT (" +
-        col + " AS ?petrimaps_internal_geometry) WHERE { " + body + " } } } }";
+        col + " AS ?petrimaps_internal_geometry) WHERE { " + sorted +
+        " } } } }";
   }
 
-  // Only the distinct non-point geometries, in the order of their IDs, so that
-  // the two passes of `GeomCache::fill` (WKT strings, then IDs) see the same
-  // order.
-  return prefixes + "SELECT DISTINCT ?geometry WHERE { " + subqueries +
-         " FILTER(!ql:isGeoPoint(?geometry)) } INTERNAL SORT BY ?geometry";
+  // Only the non-point geometries (they are not distinct)
+  return prefixes + "SELECT ?geometry WHERE { " + subqueries +
+         " FILTER(BOUND(?geometry) && !ql:isGeoPoint(?geometry)) }";
 }
 
 // _____________________________________________________________________________

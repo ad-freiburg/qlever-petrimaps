@@ -176,6 +176,8 @@ class GeomCache {
   // its own with only the non-point geometries of its result.
   bool isLazy() const { return _lazy; }
 
+  size_t getNumRows() const { return _numRows; }
+
   void request();
   size_t requestSize();
   void requestPart(size_t offset);
@@ -400,6 +402,9 @@ class GeomCache {
   bool _qidToIdOutSorted = true;
 
   bool _lazy = false;
+
+  // number of rows of the fill query, set in `requestIds` in lazy mode
+  size_t _numRows = 0;
 };
 }  // namespace petrimaps
 

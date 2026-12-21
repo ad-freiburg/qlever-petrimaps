@@ -311,8 +311,8 @@ class Requestor {
   std::string prepQueryRow(std::string query, uint64_t row) const;
 
   // The fill query for the geometry cache of a single query in lazy mode: the
-  // distinct non-point geometries of the given geometry columns of the query,
-  // sorted like the backend-wide fill query.
+  // non-point geometries of the given geometry columns of the query, one row
+  // per row of the result
   static std::string lazyFillQuery(const std::string& query,
                                    const std::vector<std::string>& geomColumns);
 
