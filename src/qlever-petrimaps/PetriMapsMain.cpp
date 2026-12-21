@@ -170,8 +170,7 @@ int main(int argc, char** argv) {
       LOG(WARN) << "No access token (-x) specified, this is a security risk.";
 
     if (lazy && cacheDir.size())
-      LOG(WARN) << "Lazy mode (-l), the cache dir (-c) is only used for the "
-                   "backend configs, no geometries are written to it.";
+      LOG(WARN) << "Lazy mode (-l), the cache dir (-c) is not used.";
 
     LOG(INFO) << "Starting server...";
     LOG(INFO) << "Max memory is " << maxMemoryGB << " GB...";
