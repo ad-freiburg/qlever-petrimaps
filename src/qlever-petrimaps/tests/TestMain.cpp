@@ -9,6 +9,7 @@
 #include "util/Test.h"
 
 using petrimaps::getMainQuery;
+using petrimaps::normLayerColor;
 
 // _____________________________________________________________________________
 int main(int argc, char** argv) {
@@ -260,5 +261,12 @@ LIMIT 10 # trailing { comment)";
     auto r = getMainQuery(q);
     TEST(r.first, ==, std::string::npos);
     TEST(r.second, ==, std::string::npos);
+  }
+
+  {
+    // layer colors with and without a leading `#`
+    TEST(normLayerColor("#FF0000"), ==, "FF0000");
+    TEST(normLayerColor("FF0000"), ==, "FF0000");
+    TEST(normLayerColor(""), ==, "");
   }
 }
