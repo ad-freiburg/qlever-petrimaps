@@ -57,6 +57,7 @@
 
 using nlohmann::json;
 using petrimaps::GeomCacheConfig;
+using petrimaps::normLayerColor;
 using petrimaps::Params;
 using petrimaps::RequestorConfig;
 using petrimaps::Server;
@@ -2417,7 +2418,8 @@ RequestorConfig Server::getRequestorCfgFromJSON(
             if (layer.value().contains("rasterh"))
               curField.rasterH = layer.value()["rasterh"].get<double>();
             if (layer.value().contains("color"))
-              curField.color = layer.value()["color"].get<std::string>();
+              curField.color =
+                  normLayerColor(layer.value()["color"].get<std::string>());
             if (layer.value().contains("colorscheme"))
               curField.colorscheme =
                   layer.value()["colorscheme"].get<std::string>();

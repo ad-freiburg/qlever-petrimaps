@@ -191,6 +191,12 @@ std::string remoteAddress(int sock, const HeaderParams& headers);
 
 std::pair<size_t, size_t> getMainQuery(const std::string& query);
 
+// Return the layer color `col` without a leading `#`, so that `#rrggbb` is
+// accepted in addition to `rrggbb`.
+inline std::string normLayerColor(const std::string& col) {
+  return !col.empty() && col[0] == '#' ? col.substr(1) : col;
+}
+
 void performCurlRequest(const std::string& url, const std::string& postFields,
                         const std::string& acceptHeader,
                         const std::string& xRealIP,
