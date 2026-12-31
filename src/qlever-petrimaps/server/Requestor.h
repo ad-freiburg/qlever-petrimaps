@@ -35,6 +35,9 @@ struct LayerConfig {
   std::string rasterMetaField = "";
   std::string toggle = "";
   bool enabled = true;
+  // If true, each geometry is shown only once, with the first of its result
+  // rows, no matter in how many rows it occurs.
+  bool distinct = false;
   double rasterW = 10;
   double rasterH = 10;
   std::string color = "3388ff";
@@ -56,7 +59,8 @@ struct RequestorConfig {
                    std::to_string(layer.rasterH) + "|" + layer.color + "|" +
                    layer.id + "|" + layer.name + "|" + layer.style + "|" +
                    layer.colorscheme + "|" + layer.toggle + "|" +
-                   layer.rasterMetaField + "|" + (layer.enabled ? "1" : "0");
+                   layer.rasterMetaField + "|" + (layer.enabled ? "1" : "0") +
+                   "|" + (layer.distinct ? "1" : "0");
     return std::to_string(hashF(query + layersStr));
   }
 };
@@ -83,6 +87,10 @@ class Requestor {
     // try to make geom cols, value cols and raster cols unique
     std::map<std::string, size_t> geomColToGid, valueColToVid, rasterColToRid;
 
+    // a geom column has one object set for its layers that show each
+    // geometry once and one for its other layers
+    std::map<std::pair<size_t, bool>, size_t> objectSetToGid;
+
     // grids can only be unique per combination of (gid, vid)
     std::map<std::pair<size_t, size_t>, size_t> gridSetIdx;
 
@@ -94,7 +102,16 @@ class Requestor {
       // if the field was not found at all in the column map, simply ignore it
       if (!_columnsMap.count(layer.geomField)) continue;
 
-      size_t gid = uniqueCol(layer.geomField, &_geomColumns, &geomColToGid);
+      std::pair<size_t, bool> objectSet{
+          uniqueCol(layer.geomField, &_geomColumns, &geomColToGid),
+          layer.distinct};
+      auto objectSetIt = objectSetToGid.find(objectSet);
+      if (objectSetIt == objectSetToGid.end()) {
+        _objectSets.push_back(objectSet);
+        objectSetIt =
+            objectSetToGid.insert({objectSet, _objectSets.size() - 1}).first;
+      }
+      size_t gid = objectSetIt->second;
       size_t vid =
           _columnsMap.count(layer.valueField)
               ? uniqueCol(layer.valueField, &_valueColumns, &valueColToVid)
@@ -124,6 +141,7 @@ class Requestor {
     LOG(util::LogLevel::INFO)
         << "[REQUESTOR] " << _layers.size() << " layers, "
         << _geomColumns.size() << " unique geom columns, "
+        << _objectSets.size() << " object sets, "
         << _valueColumns.size() << " unique value columns, "
         << _rasterMetaColumns.size() << " raster columns, " << _gridSets.size()
         << " unique grid sets";
@@ -331,7 +349,7 @@ class Requestor {
 
   mutable std::mutex _m;
 
-  // per distinct geometry column
+  // per object set (gid)
   std::vector<std::vector<std::pair<GID_TYPE, ROW_TYPE>>> _objects;
   std::vector<std::vector<util::geo::FPoint,
                           util::no_init_allocator<util::geo::FPoint>>>
@@ -351,6 +369,10 @@ class Requestor {
   std::vector<std::vector<size_t>> _rasterMetas;
 
   std::vector<std::string> _geomColumns;
+
+  // per gid, the index of its geom column in `_geomColumns` and whether each
+  // of its geometries is kept only once
+  std::vector<std::pair<size_t, bool>> _objectSets;
   std::vector<std::string> _valueColumns;
   std::vector<std::string> _rasterMetaColumns;
   std::map<std::string, size_t> _columnsMap;

@@ -50,6 +50,9 @@ void Requestor::request(const std::string& remoteAddr) {
 
   _sortColumn = "";
 
+  // per gid, see below
+  std::vector<std::vector<size_t>> distinctRows(_objectSets.size());
+
   if (_geomColumns.size()) {
     _sortColumn = _geomColumns.front();
 
@@ -68,24 +71,48 @@ void Requestor::request(const std::string& remoteAddr) {
     LOG(INFO) << "[REQUESTOR] Prepped query: " << prepedGeomQuery;
 
     reader.requestIds(prepedGeomQuery, remoteAddr);
+
+    // for each object set that keeps each geometry only once, the rows to keep
+    for (size_t gid = 0; gid < _objectSets.size(); gid++) {
+      if (!_objectSets[gid].second) continue;
+      const auto& colIds = reader._ids[_objectSets[gid].first];
+      checkMem(sizeof(size_t) * colIds.size(), _maxMemory);
+      distinctRows[gid] = firstRowsOfDistinctIds(colIds);
+    }
   }
 
   // join with geoms from GeomCache
 
-  // sort by qlever id
-  for (size_t gid = 0; gid < _geomColumns.size(); gid++) {
-    LOG(INFO) << "[REQUESTOR] Sorting " << reader._ids[gid].size()
-              << " results for column " << _geomColumns[gid]
-              << " by qlever ID...";
-    std::sort(reader._ids[gid].begin(), reader._ids[gid].end());
+  // the ids of each object set, sorted by qlever id (first the sets that only
+  // keep some of the rows of their column, the last other set then takes over
+  // the ids of its column)
+  std::vector<std::vector<IdMapping>> ids(_objectSets.size());
+  for (bool distinct : {true, false}) {
+    for (size_t gid = 0; gid < _objectSets.size(); gid++) {
+      if (_objectSets[gid].second != distinct) continue;
+      auto& colIds = reader._ids[_objectSets[gid].first];
+
+      if (distinct) {
+        checkMem(sizeof(IdMapping) * distinctRows[gid].size(), _maxMemory);
+        ids[gid].reserve(distinctRows[gid].size());
+        for (size_t row : distinctRows[gid]) ids[gid].push_back(colIds[row]);
+      } else {
+        ids[gid] = std::move(colIds);
+      }
+
+      LOG(INFO) << "[REQUESTOR] Sorting " << ids[gid].size()
+                << " results for column "
+                << _geomColumns[_objectSets[gid].first] << " by qlever ID...";
+      std::sort(ids[gid].begin(), ids[gid].end());
+    }
   }
   LOG(INFO) << "[REQUESTOR] ... done";
 
-  _objects.resize(_geomColumns.size());
-  _objectPoints.resize(_geomColumns.size());
-  _dynamicPoints.resize(_geomColumns.size());
-  _clusterObjects.resize(_geomColumns.size());
-  _numObjects.resize(_geomColumns.size());
+  _objects.resize(_objectSets.size());
+  _objectPoints.resize(_objectSets.size());
+  _dynamicPoints.resize(_objectSets.size());
+  _clusterObjects.resize(_objectSets.size());
+  _numObjects.resize(_objectSets.size());
 
   _vals.resize(_valueColumns.size());
   _valsMax.resize(_valueColumns.size(), 0);
@@ -116,16 +143,16 @@ void Requestor::request(const std::string& remoteAddr) {
     _rasterMetas[rid] = std::move(reader._rasterMetas[rid]);
   }
 
-  // bounding boxes of the geometries, per distinct geo column
-  std::vector<util::geo::FBox> pointBboxes(_geomColumns.size());
-  std::vector<util::geo::FBox> lineBboxes(_geomColumns.size());
+  // bounding boxes of the geometries, per object set
+  std::vector<util::geo::FBox> pointBboxes(_objectSets.size());
+  std::vector<util::geo::FBox> lineBboxes(_objectSets.size());
 
-  for (size_t gid = 0; gid < _geomColumns.size(); gid++) {
-    const std::string& fieldName = _geomColumns[gid];
+  for (size_t gid = 0; gid < _objectSets.size(); gid++) {
+    const std::string& fieldName = _geomColumns[_objectSets[gid].first];
     LOG(INFO) << "[REQUESTOR] Retrieving geoms from cache for field "
               << fieldName << "...";
     // (geom id, result row)
-    const auto& ret = _cache->getRelObjects(reader._ids[gid]);
+    const auto& ret = _cache->getRelObjects(ids[gid]);
     _objects[gid] = ret.first;
     _numObjects[gid] = ret.second;
 
@@ -140,7 +167,7 @@ void Requestor::request(const std::string& remoteAddr) {
     LOG(INFO) << "[REQUESTOR] Retrieving points dynamically from query...";
 
     // dynamic points present in query
-    _dynamicPoints[gid] = getDynamicPoints(reader._ids[gid]);
+    _dynamicPoints[gid] = getDynamicPoints(ids[gid]);
     _numObjects[gid] += _dynamicPoints[gid].size();
 
     LOG(INFO) << "[REQUESTOR] ... done, got " << _dynamicPoints[gid].size()
@@ -223,7 +250,7 @@ void Requestor::request(const std::string& remoteAddr) {
 
   // the clusters only depend on the geometries, they are built togethr with
   // the first grid set of a geom column, no need to do that multiple times
-  std::vector<bool> clustersDone(_geomColumns.size(), false);
+  std::vector<bool> clustersDone(_objectSets.size(), false);
 
   for (size_t gsid = 0; gsid < _gridSets.size(); gsid++) {
     const size_t gid = _gridSets[gsid].first;
@@ -233,7 +260,7 @@ void Requestor::request(const std::string& remoteAddr) {
     clustersDone[gid] = true;
 
     LOG(INFO) << "[REQUESTOR] Building grid for geom column "
-              << _geomColumns[gid] << " weighted by "
+              << _geomColumns[_objectSets[gid].first] << " weighted by "
               << (vid == NO_COL ? "-" : _valueColumns[vid]) << "...";
 
     const util::geo::FBox& pointBbox = pointBboxes[gid];

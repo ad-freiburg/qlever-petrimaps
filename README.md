@@ -64,7 +64,7 @@ with the value of the `Authorization` header set to `<access token>`. Optionally
       ?osm_id geo:hasGeometry ?geometry .
     }
 
-To use other columns, they must be configured during query time. See the example integration page below for how to use different layers.
+To use other columns, they must be configured during query time. See the example integration page below for how to use different layers. A layer with `"distinct": true` shows each geometry only once (with the first of its result rows), no matter in how many rows of the result it occurs.
 
 ## Example integration page
 
