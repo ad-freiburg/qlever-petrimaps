@@ -2413,6 +2413,8 @@ RequestorConfig Server::getRequestorCfgFromJSON(
             if (layer.value().contains("enabled"))
               curField.enabled = layer.value()["enabled"].get<bool>();
             ;
+            if (layer.value().contains("distinct"))
+              curField.distinct = layer.value()["distinct"].get<bool>();
             if (layer.value().contains("rasterw"))
               curField.rasterW = layer.value()["rasterw"].get<double>();
             if (layer.value().contains("rasterh"))

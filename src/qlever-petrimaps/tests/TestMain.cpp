@@ -8,7 +8,9 @@
 #include "util/Misc.h"
 #include "util/Test.h"
 
+using petrimaps::firstRowsOfDistinctIds;
 using petrimaps::getMainQuery;
+using petrimaps::IdMapping;
 using petrimaps::normLayerColor;
 
 // _____________________________________________________________________________
@@ -268,5 +270,20 @@ LIMIT 10 # trailing { comment)";
     TEST(normLayerColor("#FF0000"), ==, "FF0000");
     TEST(normLayerColor("FF0000"), ==, "FF0000");
     TEST(normLayerColor(""), ==, "");
+  }
+
+  {
+    // the first row of each distinct ID, in the order of the rows
+    std::vector<IdMapping> ids;
+    for (uint64_t qid : {7, 3, 7, 5, 3, 7}) {
+      ids.push_back({QLEVER_ID_TYPE{qid}, ID_TYPE{ids.size()}});
+    }
+
+    auto rows = firstRowsOfDistinctIds(ids);
+    TEST(rows.size(), ==, 3);
+    TEST(rows[0], ==, 0);
+    TEST(rows[1], ==, 1);
+    TEST(rows[2], ==, 3);
+    TEST(firstRowsOfDistinctIds({}).size(), ==, 0);
   }
 }

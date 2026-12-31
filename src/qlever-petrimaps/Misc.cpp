@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -632,8 +633,8 @@ std::pair<size_t, size_t> petrimaps::getMainQuery(const std::string& q) {
       unsigned char prev = i > 0 ? q[i - 1] : ' ';
       unsigned char next = i + 6 == q.size() ? ' ' : q[i + 6];
       if (util::toLower(q.substr(i, 6)) == "select" && prev < 0x80 &&
-          !std::isalnum(prev) && !std::strchr("_-.:?$", prev) &&
-          next < 0x80 && !std::isalnum(next) && !std::strchr("_-.:", next))
+          !std::isalnum(prev) && !std::strchr("_-.:?$", prev) && next < 0x80 &&
+          !std::isalnum(next) && !std::strchr("_-.:", next))
         start = i;
     }
 
@@ -642,4 +643,24 @@ std::pair<size_t, size_t> petrimaps::getMainQuery(const std::string& q) {
 
   if (start == std::string::npos) return {std::string::npos, std::string::npos};
   return {start, end};
+}
+
+// _____________________________________________________________________________
+std::vector<size_t> petrimaps::firstRowsOfDistinctIds(
+    const std::vector<IdMapping>& ids) {
+  std::vector<size_t> rows(ids.size());
+  std::iota(rows.begin(), rows.end(), 0);
+
+  // group the positions by QLever ID, the first position of each ID first
+  std::stable_sort(rows.begin(), rows.end(), [&ids](size_t a, size_t b) {
+    return ids[a].qid < ids[b].qid;
+  });
+  rows.erase(std::unique(rows.begin(), rows.end(),
+                         [&ids](size_t a, size_t b) {
+                           return ids[a].qid == ids[b].qid;
+                         }),
+             rows.end());
+
+  std::sort(rows.begin(), rows.end());
+  return rows;
 }

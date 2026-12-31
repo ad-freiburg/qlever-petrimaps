@@ -191,6 +191,10 @@ std::string remoteAddress(int sock, const HeaderParams& headers);
 
 std::pair<size_t, size_t> getMainQuery(const std::string& query);
 
+// Return, in increasing order, the positions in `ids` that hold the first
+// occurrence of their QLever ID.
+std::vector<size_t> firstRowsOfDistinctIds(const std::vector<IdMapping>& ids);
+
 // Return the layer color `col` without a leading `#`, so that `#rrggbb` is
 // accepted in addition to `rrggbb`.
 inline std::string normLayerColor(const std::string& col) {
